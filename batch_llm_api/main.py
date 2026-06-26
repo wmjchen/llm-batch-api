@@ -13,10 +13,12 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import structlog
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 
 from batch_llm_api.api.health import router as health_router
 from batch_llm_api.config import settings
+from batch_llm_api.errors import BatchAPIError
 
 log = structlog.get_logger(__name__)
 
@@ -45,3 +47,9 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(title="batch-llm-api", version="0.1.0", lifespan=lifespan)
 app.include_router(health_router)
+
+
+@app.exception_handler(BatchAPIError)
+async def batch_api_error_handler(_request: Request, exc: BatchAPIError) -> JSONResponse:
+    """Render any domain error as the OpenAI-shaped error envelope (T3)."""
+    return JSONResponse(status_code=exc.status_code, content=exc.to_response())
