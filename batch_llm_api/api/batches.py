@@ -37,19 +37,32 @@ from datetime import datetime, timedelta
 from typing import Annotated, Any
 
 import structlog
-from fastapi import APIRouter, Depends, Header
+from fastapi import APIRouter, Depends, Header, Query
 from pydantic import ValidationError
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from batch_llm_api.auth import require_api_key
 from batch_llm_api.config import settings
 from batch_llm_api.db import get_db_session
+from batch_llm_api.dispatch.state import (
+    batch_to_cancelled,
+    batch_to_cancelling,
+    cancel_remaining_pending,
+    clear_paused,
+)
 from batch_llm_api.errors import BadRequestError, ConflictError, NotFoundError, PayloadTooLargeError
 from batch_llm_api.limiters import SystemClock
 from batch_llm_api.models import Batch, BatchLine, FileObject, Idempotency
 from batch_llm_api.providers import get_registry
 from batch_llm_api.schemas import Batch as BatchSchema
-from batch_llm_api.schemas import BatchCreate, BatchErrorItem, BatchErrors, BatchInputLine
+from batch_llm_api.schemas import (
+    BatchCreate,
+    BatchErrorItem,
+    BatchErrors,
+    BatchInputLine,
+    BatchList,
+)
 from batch_llm_api.storage import Storage, get_storage
 
 log = structlog.get_logger(__name__)
@@ -405,6 +418,111 @@ async def create_batch(
         line_count=len(resolved),
     )
     return BatchSchema.from_model(batch_row)
+
+
+# --------------------------------------------------------------------------- #
+# GET /v1/batches/{batch_id} — retrieve
+# --------------------------------------------------------------------------- #
+
+
+@router.get("/{batch_id}")
+async def retrieve_batch(batch_id: str, db: DBSession) -> BatchSchema:
+    """Retrieve a single batch by id (spec §3 retrieve; OpenAI-shaped)."""
+    row = await db.get(Batch, batch_id)
+    if row is None:
+        raise NotFoundError(f"No such batch: {batch_id}")
+    return BatchSchema.from_model(row)
+
+
+# --------------------------------------------------------------------------- #
+# GET /v1/batches — list
+# --------------------------------------------------------------------------- #
+
+# OpenAI Batch list accepts only ``after`` + ``limit`` (no ``order`` param,
+# unlike /v1/files). Default 20, max 100.
+_DEFAULT_BATCH_LIST_LIMIT = 20
+_MAX_BATCH_LIST_LIMIT = 100
+
+
+@router.get("")
+async def list_batches(
+    db: DBSession,
+    after: str | None = Query(None),
+    limit: int = Query(_DEFAULT_BATCH_LIST_LIMIT, ge=1, le=_MAX_BATCH_LIST_LIMIT),
+) -> BatchList:
+    """Cursor-paginated batch list, newest-first (spec §3 list; OpenAI-shaped).
+
+    Ordered by ``created_at`` desc with an ``id`` tiebreak so equal-timestamp
+    rows paginate stably. The cursor is the prior page's ``last_id``; the
+    query fetches ``limit + 1`` rows to decide ``has_more``.
+    """
+    stmt = select(Batch).order_by(Batch.created_at.desc(), Batch.id.desc()).limit(limit + 1)
+    if after is not None:
+        cursor_subq = select(Batch.created_at).where(Batch.id == after).scalar_subquery()
+        # desc ordering: next page = rows strictly older than the cursor row
+        # (tiebreak on id).
+        stmt = stmt.where(
+            (Batch.created_at < cursor_subq)
+            | ((Batch.created_at == cursor_subq) & (Batch.id < after))
+        )
+
+    result = await db.execute(stmt)
+    rows = list(result.scalars().all())
+    has_more = len(rows) > limit
+    page = rows[:limit]
+    return BatchList(
+        data=[BatchSchema.from_model(b) for b in page],
+        first_id=page[0].id if page else None,
+        last_id=page[-1].id if page else None,
+        has_more=has_more,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# POST /v1/batches/{batch_id}/cancel
+# --------------------------------------------------------------------------- #
+
+
+@router.post("/{batch_id}/cancel")
+async def cancel_batch(batch_id: str, db: DBSession) -> BatchSchema:
+    """Cancel an in-progress batch (spec §3 cancel; OpenAI-shaped).
+
+    Only ``in_progress`` batches are cancelable; any other status surfaces as
+    409 ``Cannot cancel a batch with status '<status>'.`` (matching the OpenAI
+    envelope). On success the batch moves ``in_progress → cancelling →
+    cancelled`` synchronously, ``paused_until`` is cleared (cancel-during-paused
+    is allowed, spec §6), and remaining ``pending`` lines flip to ``cancelled``.
+
+    ``in_progress`` lines (claimed by a running dispatcher) are left untouched
+    here — the dispatcher (T12) checks the cancellation flag between lines and
+    finalizes its own claimed line. The status guard is atomic: if another
+    caller moved the state between the pre-check and the guarded ``UPDATE``,
+    the transition returns 0 rows and we refresh to report the true status.
+    """
+    batch = await db.get(Batch, batch_id)
+    if batch is None:
+        raise NotFoundError(f"No such batch: {batch_id}")
+
+    if batch.status != "in_progress":
+        raise ConflictError(f"Cannot cancel a batch with status '{batch.status}'.")
+
+    now = SystemClock.now()
+    ok = await batch_to_cancelling(db, batch_id, now=now)
+    if not ok:
+        # Lost a race between the pre-check and the guarded transition; report
+        # the current status the same way as a non-cancelable attempt.
+        await db.refresh(batch)
+        raise ConflictError(f"Cannot cancel a batch with status '{batch.status}'.")
+
+    # Cancel-during-paused: clear the pause so the scheduler/dispatcher doesn't
+    # keep skipping this batch (spec §6).
+    await clear_paused(db, batch_id)
+    # Flip remaining pending lines; in_progress lines finish on their own (T12).
+    await cancel_remaining_pending(db, batch_id)
+    await batch_to_cancelled(db, batch_id, now=now)
+    await db.refresh(batch)
+    log.info("batches.cancelled", batch_id=batch_id)
+    return BatchSchema.from_model(batch)
 
 
 __all__ = ["router"]

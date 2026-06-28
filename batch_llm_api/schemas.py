@@ -235,3 +235,25 @@ class BatchCreate(BaseModel):
     endpoint: Literal["/v1/chat/completions", "/v1/embeddings"]
     completion_window: Literal["24h"]
     metadata: dict[str, str] | None = None
+
+
+class BatchList(BaseModel):
+    """OpenAI cursor-paginated list envelope for ``GET /v1/batches``.
+
+    Mirrors ``FileList``: ``object: "list"``, ``data`` rows, ``first_id``/
+    ``last_id`` bound the page (object IDs), ``has_more`` advises the caller
+    whether to issue another request with ``after=last_id``.
+
+    The official ``openai`` SDK's ``SyncCursorPage[Batch]`` only declares
+    ``data`` + ``has_more`` and silently discards ``object``/``first_id``/
+    ``last_id``, but the wire HTTP API emits all five for byte-compatibility
+    with raw HTTP and non-Python clients.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    object: Literal["list"] = "list"
+    data: list[Batch] = Field(default_factory=list)
+    first_id: str | None = None
+    last_id: str | None = None
+    has_more: bool = False
