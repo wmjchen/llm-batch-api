@@ -37,5 +37,9 @@ class Settings(BaseSettings):
     # Dispatcher: number of concurrent asyncio batch-tasks (spec §8)
     worker_concurrency: int = 1
 
+    # Path to the upstream provider profiles YAML (spec §8; not hot-reloaded —
+    # restart to apply). Keys are pulled from the environment, not this file.
+    providers_file: str = "./providers.yaml"
+
 
 settings = Settings()

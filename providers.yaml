@@ -1,0 +1,25 @@
+# Upstream provider profiles (spec §8). Loaded once at startup; restart to
+# apply changes (no hot-reload). Resolution is via the `provider/model` prefix
+# on request bodies (e.g. `body.model = "mistral/mistral-medium-latest"`).
+#
+# SECURITY: this file is committed and contains NO secret material. Each key
+# entry names an environment variable (`key_env`) whose value is the real API
+# key; the env var must be present at boot for the loader to succeed. This
+# deliberately deviates from the literal inline `key:` schema shown in spec §8
+# to satisfy spec §7 (no secrets in committed config). The line-level shape
+# (rps/tpm per key, multiple keys per provider for round-robin) is preserved.
+providers:
+  - name: mistral
+    base_url: https://api.mistral.ai/v1
+    keys:
+      # Free tier: 0.83 rps, 25000 tpm. Provide MISTRAL_API_KEY in .env.
+      - key_env: MISTRAL_API_KEY
+        rps: 0.83
+        tpm: 25000
+
+  - name: openai
+    base_url: https://api.openai.com/v1
+    keys:
+      - key_env: OPENAI_API_KEY
+        rps: 0.83
+        tpm: 25000

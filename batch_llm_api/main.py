@@ -19,6 +19,7 @@ from fastapi.responses import JSONResponse
 from batch_llm_api.api.health import router as health_router
 from batch_llm_api.config import settings
 from batch_llm_api.errors import BatchAPIError
+from batch_llm_api.providers import ProviderConfigError, load_providers, set_registry
 
 log = structlog.get_logger(__name__)
 
@@ -40,6 +41,15 @@ def configure_logging() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     configure_logging()
+    # Load upstream profiles once at boot (spec §8: no hot-reload). A missing
+    # file or unset key env var is fatal — the dispatcher cannot run without
+    # credentials, and failing loud on misconfig beats silent first-request 500s.
+    try:
+        registry = load_providers(settings.providers_file)
+    except ProviderConfigError as exc:
+        log.error("providers.load_failed", error=str(exc))
+        raise
+    set_registry(registry)
     log.info("service.starting", worker_concurrency=settings.worker_concurrency)
     yield
     log.info("service.stopping")
