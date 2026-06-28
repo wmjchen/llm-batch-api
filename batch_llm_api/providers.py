@@ -69,7 +69,11 @@ class ResolvedProvider(BaseModel):
     proxy needs to call the upstream for one request.
 
     ``key`` is a ``SecretStr`` so it survives structured logging without being
-    surfaced (spec §7).
+    surfaced (spec §7). ``key_index`` is the position of the chosen key in the
+    provider's key list at resolve time; the dispatcher pairs it with
+    ``provider`` to look up the per-key ``(RpsLimiter, TpmLimiter)`` bucket
+    (T8). It is *not* caller-visible: the wire Batch/File schemas never carry
+    it, and structlog processors never reference it.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -80,6 +84,7 @@ class ResolvedProvider(BaseModel):
     rps: float
     tpm: int
     upstream_model: str
+    key_index: int = 0
 
 
 class ProviderRegistry:
@@ -91,11 +96,15 @@ class ProviderRegistry:
 
     def __init__(self, providers: dict[str, ProviderProfile]) -> None:
         self._providers: dict[str, ProviderProfile] = providers
-        # Per-provider infinite iterator over its keys. `cycle` would also work
-        # but a deque we rotate explicitly keeps the "advance once per resolve"
-        # contract obvious to readers.
-        self._key_cycles: dict[str, deque[KeyProfile]] = {
-            name: deque(p.keys) for name, p in providers.items()
+        # Per-provider infinite iterator over (key, original_index) pairs. The
+        # index pins the chosen key to its position in the *declared* key list
+        # so the per-key limiter buckets (T8) stay stable across rotates —
+        # ``deque.rotate`` changes head position, not identity, so we pair the
+        # profile with its origin position here rather than re-deriving it via
+        # ``list.index`` (which would collide on duplicate key declarations).
+        self._key_cycles: dict[str, deque[tuple[KeyProfile, int]]] = {
+            name: deque((kp, i) for i, kp in enumerate(p.keys))
+            for name, p in providers.items()
         }
 
     def names(self) -> list[str]:
@@ -143,8 +152,10 @@ class ProviderRegistry:
                 code="invalid_model",
             )
 
-        # Round-robin: pop the head, send it to the tail, advance once per call.
-        chosen = keys[0]
+        # Round-robin: read the head, rotate it to the tail, advance once per
+        # call. ``rotate(-1)`` is O(1) for a deque; we read ``(chosen, index)``
+        # before rotating so the index reflects the slot used for THIS call.
+        chosen, key_index = keys[0]
         keys.rotate(-1)
 
         assert chosen.key is not None  # loader populates; never None at runtime
@@ -155,6 +166,7 @@ class ProviderRegistry:
             rps=chosen.rps,
             tpm=chosen.tpm,
             upstream_model=upstream_model,
+            key_index=key_index,
         )
 
 
