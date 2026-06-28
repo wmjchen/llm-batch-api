@@ -120,7 +120,7 @@ storage/
 
 ## 8. Deployment assumptions
 
-- **Stack:** Python 3.11+, FastAPI, `httpx` for upstream calls, `pydantic` v2 + `pydantic-settings`, SQLAlchemy 2 (async) + psycopg3, Alembic for migrations, `tiktoken` for fallback token counting, `aiofiles` for JSONL streaming, `tenacity` for backoff, `structlog` for structured logging.
+- **Stack:** Python 3.11+, **uv** (package manager, venv, and command runner — `uv sync`/`uv run`; lockfile committed), FastAPI, `httpx` for upstream calls, `pydantic` v2 + `pydantic-settings`, SQLAlchemy 2 (async) + psycopg3, Alembic for migrations, `tiktoken` for fallback token counting, `aiofiles` for JSONL streaming, `tenacity` for backoff, `structlog` for structured logging.
 - **Topology:** A single combined process running uvicorn (FastAPI) with the dispatcher spawned in the app lifespan (asyncio tasks). One dispatcher process; `WORKER_CONCURRENCY` = number of concurrent asyncio batch-tasks (default 1). Per-key RPS/TPM limiters are in-memory singletons in that process. Scaling to multiple worker processes is deferred (would require externalizing limiters). docker-compose later.
 - **Dependencies:** Postgres required. Redis optional (not in v1). Local filesystem under `STORAGE_DIR`. S3-compatible storage deferred.
 - **Environment:** Linux server in user's infra. No cloud-specific dependencies. TLS terminated by a reverse proxy (nginx/caddy) in front of uvicorn (operator-provided).

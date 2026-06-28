@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling"]
+build-backend = "hatchling.build"
 
 [project]
 name = "batch-llm-api"
@@ -23,9 +23,11 @@ dependencies = [
     "aiofiles>=23.2",
     "tenacity>=8.2",
     "structlog>=24.1",
+    "pyyaml>=6.0.3",
+    "python-multipart>=0.0.32",
 ]
 
-[project.optional-dependencies]
+[dependency-groups]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
@@ -33,10 +35,9 @@ dev = [
     "openai>=1.10",
     "ruff>=0.3",
     "mypy>=1.9",
+    "types-pyyaml>=6.0.12.20260518",
+    "types-aiofiles>=25.1.0.20260518",
 ]
-
-[tool.setuptools.packages.find]
-include = ["batch_llm_api*"]
 
 [tool.ruff]
 target-version = "py311"

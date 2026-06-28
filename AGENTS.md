@@ -23,8 +23,9 @@ A drop-in SDK client should work by changing only `base_url`. Byte-compatibility
 
 ## 2. Stack
 
-Python 3.11+. Do not introduce libraries outside this list without a stated reason:
+Python 3.11+. **uv** is the package manager and venv runner; do not call `pip` directly — use `uv sync` (install) and `uv run <cmd>` (run anything in the project venv). The lockfile (`uv.lock`) is committed; `.venv/` is not. Do not introduce libraries outside this list without a stated reason:
 
+- **uv** — dependency management, venv, and command runner (`uv sync`, `uv run`, `uv add`/`uv add --dev`).
 - **FastAPI** — HTTP layer.
 - **httpx** — all upstream HTTP calls. **No OpenAI SDK in the dispatch path** (spec §3); the SDK is a dev-only dependency used solely by the e2e test suite.
 - **pydantic v2 + pydantic-settings** — schemas and config.
@@ -47,28 +48,32 @@ Runtime topology: a single combined uvicorn process with the dispatcher spawned 
 Standard commands agents should run. If any is missing from the environment, surface it rather than inventing a substitute.
 
 ```bash
-# Install (editable) with dev extras
-pip install -e ".[dev]"
+# Install (editable) with dev extras — creates/updates .venv and uv.lock
+uv sync
 
 # Lint + format
-ruff check .
-ruff format .
+uv run ruff check .
+uv run ruff format .
 
 # Typecheck
-mypy batch_llm_api
+uv run mypy batch_llm_api
 
 # Tests (Postgres must be up — see §6)
-pytest -q
-pytest tests/api/test_files.py        # a subset
-pytest tests/e2e                      # drop-in SDK suite
+uv run pytest -q
+uv run pytest tests/api/test_files.py        # a subset
+uv run pytest tests/e2e                      # drop-in SDK suite
 
 # Run the app locally
-uvicorn batch_llm_api.main:app --reload
+uv run uvicorn batch_llm_api.main:app --reload
 
 # Migrations
-alembic upgrade head
-alembic downgrade base
-alembic revision -m "<message>"      # autogenerate; ALWAYS review
+uv run alembic upgrade head
+uv run alembic downgrade base
+uv run alembic revision -m "<message>"      # autogenerate; ALWAYS review
+
+# Add a runtime / dev dependency
+uv add httpx
+uv add --dev respx
 ```
 
 Postgres for tests is provided by `docker-compose.test.yml` and exposed via `TEST_DATABASE_URL`. Bring it up before running tests:
@@ -77,7 +82,7 @@ Postgres for tests is provided by `docker-compose.test.yml` and exposed via `TES
 docker compose -f docker-compose.test.yml up -d postgres
 ```
 
-**Before declaring a task done**, run `ruff check .`, `mypy batch_llm_api`, and the relevant `pytest` subset. Do not skip these. If the correct command for a check is unclear, ask and then add it to this file.
+**Before declaring a task done**, run `uv run ruff check .`, `uv run mypy batch_llm_api`, and the relevant `uv run pytest` subset. Do not skip these. If the correct command for a check is unclear, ask and then add it to this file.
 
 ---
 
@@ -203,7 +208,7 @@ Output JSONL is assembled by **append-per-line as responses arrive**, not buffer
 3. **Follow the task ordering in `plan.md`** when implementing planned work — the dependency DAG exists for a reason. Don't jump T12 ahead of T8/T9/T10.
 4. **Make the change minimal.** Prefer editing existing files to creating new ones. Prefer extending a schema to forking it.
 5. **Add or update tests** in the matching `tests/` subdir. Concurrency-sensitive changes get concurrency tests; time-sensitive changes get injectable-clock tests.
-6. **Run the checks** from §3: `ruff check .`, `mypy batch_llm_api`, and the relevant `pytest` subset. Fix what you broke before reporting done.
+6. **Run the checks** from §3: `uv run ruff check .`, `uv run mypy batch_llm_api`, and the relevant `uv run pytest` subset. Fix what you broke before reporting done.
 7. **When the user asks you to commit:** stage only the intended files, never secrets, never `plan.md`. Write a concise message matching repo style. Do not push or open a PR unless asked.
 
 ### Working with the state machine

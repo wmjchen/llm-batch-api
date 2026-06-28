@@ -13,19 +13,22 @@ contribution conventions.
 ## Requirements
 
 - Python 3.11+
+- [uv](https://docs.astral.sh/uv/) (package manager, venv, and command runner)
 - Postgres (required by later tasks; provided for tests via `docker-compose.test.yml`)
 
 ## Install
 
 ```bash
-pip install -e ".[dev]"
+uv sync
 ```
+
+This creates `.venv` and resolves/installs from the committed `uv.lock`.
 
 ## Run locally
 
 ```bash
 cp .env.example .env       # then edit values
-uvicorn batch_llm_api.main:app --reload
+uv run uvicorn batch_llm_api.main:app --reload
 ```
 
 `GET /healthz` is the unauthenticated liveness probe; all `/v1/*` routes
@@ -57,13 +60,13 @@ Provider upstream profiles (base URLs and keys) live in `providers.yaml`
 docker compose -f docker-compose.test.yml up -d postgres
 export TEST_DATABASE_URL=postgresql+psycopg://batch:batch@localhost:5432/batch_test
 
-pytest -q
+uv run pytest -q
 ```
 
 ## Checks
 
 ```bash
-ruff check .
-mypy batch_llm_api
-pytest -q
+uv run ruff check .
+uv run mypy batch_llm_api
+uv run pytest -q
 ```
