@@ -139,6 +139,8 @@ class FileObject(BaseModel):
     error JSONL with ``purpose='batch_error'``, but the SDK's ``FileObject.purpose``
     literal does not admit ``batch_error`` — so it is emitted as the SDK-valid
     ``batch_output`` here (storage keeps ``batch_error`` for internal/admin queries).
+    ``expires_at`` is part of the SDK type; v1 never populates it (the column is
+    nullable) but the wire shape accepts the optional so round-trips don't coerce.
     """
 
     model_config = ConfigDict(extra="ignore")
@@ -150,6 +152,7 @@ class FileObject(BaseModel):
     filename: str
     purpose: str
     status: Literal["uploaded", "processed", "error"]
+    expires_at: int | None = None
     status_details: str | None = None
 
     @classmethod
@@ -163,7 +166,38 @@ class FileObject(BaseModel):
             filename=f.filename,
             purpose=emitted_purpose,
             status=f.status,
+            expires_at=_unix(f.expires_at),
         )
+
+
+class FileDeleted(BaseModel):
+    """OpenAI ``FileDeleted`` envelope returned by ``DELETE /files/{id}``.
+
+    Matches ``openai.types.FileDeleted``: ``{id, object: "file", deleted: true}``.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: str
+    object: Literal["file"] = "file"
+    deleted: bool = True
+
+
+class FileList(BaseModel):
+    """OpenAI cursor-paginated list envelope for ``GET /files``.
+
+    ``object: "list"``, ``data`` rows, ``first_id``/``last_id`` are the bounding
+    page cursors (object IDs), ``has_more`` advises the caller whether to issue
+    another request with ``after=last_id``.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    object: Literal["list"] = "list"
+    data: list[FileObject] = Field(default_factory=list)
+    first_id: str | None = None
+    last_id: str | None = None
+    has_more: bool = False
 
 
 class BatchInputLine(BaseModel):

@@ -16,10 +16,12 @@ import structlog
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from batch_llm_api.api.files import router as files_router
 from batch_llm_api.api.health import router as health_router
 from batch_llm_api.config import settings
 from batch_llm_api.errors import BatchAPIError
 from batch_llm_api.providers import ProviderConfigError, load_providers, set_registry
+from batch_llm_api.storage import get_storage
 
 log = structlog.get_logger(__name__)
 
@@ -50,6 +52,9 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         log.error("providers.load_failed", error=str(exc))
         raise
     set_registry(registry)
+    # Bootstrap the storage directories once on startup so the first request
+    # never pays the mkdir cost and a missing root is caught at boot, not mid-upload.
+    await get_storage().ensure_dirs()
     log.info("service.starting", worker_concurrency=settings.worker_concurrency)
     yield
     log.info("service.stopping")
@@ -57,6 +62,9 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(title="batch-llm-api", version="0.1.0", lifespan=lifespan)
 app.include_router(health_router)
+# Mount /v1/files before the /v1/* catch-all proxy (T15) so it isn't shadowed
+# (spec §4 route ordering). Order matters because the catch-all is a prefix match.
+app.include_router(files_router)
 
 
 @app.exception_handler(BatchAPIError)

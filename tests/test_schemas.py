@@ -167,10 +167,14 @@ def test_file_object_keys_and_timestamps() -> None:
         "filename",
         "purpose",
         "status",
+        "expires_at",
         "status_details",
     }
     assert dumped["object"] == "file"
     assert dumped["created_at"] == int(EPOCH.timestamp())
+    # v1 never populates expires_at; it serializes as None so the SDK
+    # round-trips the optional without coercion.
+    assert dumped["expires_at"] is None
     # content_path is internal-only and never serialized.
     assert "content_path" not in dumped
 

@@ -96,6 +96,9 @@ class FileObject(Base):
     status: Mapped[str] = mapped_column(String(16), default="uploaded")
     # Absolute path under STORAGE_DIR; set on upload.
     content_path: Mapped[str] = mapped_column(String(1024))
+    # OpenAI FileObject.expires_at; nullable because v1 never populates it but
+    # the wire shape must accept the optional so the SDK round-trips it.
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class BatchLine(Base):

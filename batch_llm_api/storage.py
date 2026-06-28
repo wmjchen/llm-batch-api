@@ -35,8 +35,17 @@ log = structlog.get_logger(__name__)
 
 FileKind = Literal["input", "output", "error"]
 _KNOWN_KINDS: frozenset[str] = frozenset({"input", "output", "error"})
-
+# Maps a stored/DB ``files.purpose`` value to the on-disk kind directory.
+# ``batch_error`` folds onto ``output`` on retrieval? No — the spec stores
+# error JSONL separately under ``error/``; only the wire ``purpose`` encoder
+# (T3 schemas) folds ``batch_error`` to ``batch_output`` for SDK compatibility.
+_PURPOSE_TO_KIND: dict[str, FileKind] = {
+    "batch": "input",
+    "batch_output": "output",
+    "batch_error": "error",
+}
 _READ_CHUNK = 64 * 1024
+_storage_singleton: Storage | None = None
 
 
 class _AsyncFileLike(Protocol):
@@ -277,9 +286,48 @@ async def _mkdir_p(path: Path) -> None:
     await aios.makedirs(str(path), exist_ok=True)
 
 
+def get_storage() -> Storage:
+    """FastAPI dependency returning the process-wide ``Storage`` singleton.
+
+    Built lazily from ``settings.storage_dir`` / ``max_file_size_mb`` /
+    ``max_lines_per_batch``; the first call constructs it, subsequent calls
+    return the same instance. ``ensure_dirs`` is invoked by the app lifespan
+    so directories exist before the first request, but tests typically call
+    ``ensure_dirs`` themselves on their own tmp-backed instance and override
+    this dependency via ``app.dependency_overrides[get_storage]``.
+    """
+    global _storage_singleton
+    if _storage_singleton is None:
+        from batch_llm_api.config import settings
+
+        _storage_singleton = Storage(
+            Path(settings.storage_dir),
+            StorageLimits(
+                max_bytes=settings.max_file_size_mb * 1024 * 1024,
+                max_lines=settings.max_lines_per_batch,
+            ),
+        )
+    return _storage_singleton
+
+
+def kind_for_purpose(purpose: str) -> FileKind:
+    """Resolve an on-disk kind directory from a stored ``files.purpose``.
+
+    ``batch_error`` maps to the ``error/`` directory even though the wire
+    encoder folds it onto ``batch_output`` (T3 schemas) — the disk layout
+    keeps the error JSONL separate so internal/admin queries can find it.
+    """
+    kind = _PURPOSE_TO_KIND.get(purpose)
+    if kind is None:
+        raise ValueError(f"unknown purpose: {purpose!r}")
+    return kind
+
+
 __all__ = [
     "FileKind",
     "LineWriter",
     "Storage",
     "StorageLimits",
+    "get_storage",
+    "kind_for_purpose",
 ]
