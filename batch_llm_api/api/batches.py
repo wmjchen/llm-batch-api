@@ -1,0 +1,410 @@
+"""Batches API — ``POST /v1/batches`` create endpoint (spec §3; plan T10).
+
+Implements the create-only flow per spec §3 steps 1-5 and the spec §6 idempotency
+edge case:
+
+  - Resolve ``input_file_id`` → file row; must exist, ``purpose=batch``, status
+    ``uploaded`` or ``processed``. Uploads are atomic in v1 (T6 streams +
+    ``os.replace``), so an ``uploaded`` file is already byte-ready for use;
+    the spec's "is processed" wording (§3) is satisfied because file processing
+    is synchronous rather than async-pending.
+  - ``completion_window`` must be ``"24h"`` (schema-enforced via ``Literal``).
+  - Parse each JSONL line; collect per-line errors (malformed JSON, missing
+    required fields). Spec §3 step 2: "fail the whole batch at validation if
+    **any** line is malformed" — so a single bad line flips the batch to
+    ``status=failed`` with ``errors.data`` listing offending line numbers
+    (1-indexed) and no ``batch_lines`` rows. Single-line resilience is a
+    dispatch-time behavior (T12), not a create-time one (AGENTS.md §6).
+  - Resolve ``body.model`` per line via the provider registry; require
+    ``/`` prefix and known provider, else 400 ``invalid_request_error``
+    (``param=model``). This 400 happens BEFORE any batch row is persisted so
+    there is no half-batch state to roll back (spec §6 / spec §7).
+  - Idempotency-Key (optional header): within-TTL match → return the existing
+    batch; expired → treat as not present (delete the stale row); body-hash
+    mismatch → 409 (spec §6 / spec §1).
+  - Body hash = SHA-256 of canonical JSON (sorted keys, no whitespace) over
+    the full request body incl. ``input_file_id`` (spec §6 / AGENTS.md §7).
+  - Persist one ``batches`` row (``status=validating``) + one ``batch_lines``
+    row per parsed line, then write the idempotency record. The dispatcher
+    (T12) flips ``validating → in_progress`` on pickup; that's not done here.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import datetime, timedelta
+from typing import Annotated, Any
+
+import structlog
+from fastapi import APIRouter, Depends, Header
+from pydantic import ValidationError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from batch_llm_api.auth import require_api_key
+from batch_llm_api.config import settings
+from batch_llm_api.db import get_db_session
+from batch_llm_api.errors import BadRequestError, ConflictError, NotFoundError, PayloadTooLargeError
+from batch_llm_api.limiters import SystemClock
+from batch_llm_api.models import Batch, BatchLine, FileObject, Idempotency
+from batch_llm_api.providers import get_registry
+from batch_llm_api.schemas import Batch as BatchSchema
+from batch_llm_api.schemas import BatchCreate, BatchErrorItem, BatchErrors, BatchInputLine
+from batch_llm_api.storage import Storage, get_storage
+
+log = structlog.get_logger(__name__)
+
+router = APIRouter(
+    prefix="/v1/batches",
+    tags=["batches"],
+    dependencies=[Depends(require_api_key)],
+)
+
+DBSession = Annotated[AsyncSession, Depends(get_db_session)]
+StorageDep = Annotated[Storage, Depends(get_storage)]
+
+# Spec §6 accepted completion window is ``24h`` only → 24h window for ``expires_at``.
+_COMPLETION_WINDOW_HOURS = 24
+# Required fields on a Batch input line per spec §3 step 2 (mirrors BatchInputLine).
+_REQUIRED_LINE_FIELDS: tuple[str, ...] = ("custom_id", "method", "url", "body")
+
+
+# --------------------------------------------------------------------------- #
+# Canonical body hash (spec §6 / AGENTS.md §7 idempotency rules)
+# --------------------------------------------------------------------------- #
+
+
+def _canonical_hash(body_dict: dict[str, Any]) -> str:
+    """SHA-256 hex of canonical JSON (sorted keys, no whitespace).
+
+    Pydantic's ``model_dump(mode="json")`` normalizes a parsed body into a dict
+    of the declared fields only (``extra="forbid"`` rejects unknowns upstream),
+    so two requests that differ only in field order — or in ``metadata: null``
+    vs absent ``metadata`` — hash identically. Bytes-wise different but
+    semantically equal bodies collapse, which matches "same key + same body"
+    semantics a caller reasonably expects.
+    """
+    canonical = json.dumps(body_dict, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+# --------------------------------------------------------------------------- #
+# Idempotency lookup / insert
+# --------------------------------------------------------------------------- #
+
+
+async def _lookup_idempotency(
+    db: AsyncSession,
+    key: str,
+    now: datetime,
+) -> tuple[Idempotency, Batch] | None:
+    """Resolve an in-TTL idempotency record to its batch.
+
+    Returns ``None`` for: missing key, expired row, or stale row whose batch was
+    deleted. An expired/stale row is removed from the DB so the subsequent
+    insert doesn't trip the unique constraint on ``key``; that delete rides the
+    route's transaction (committed at the end, rolled back if the route raises).
+    """
+    row = await db.get(Idempotency, key)
+    if row is None:
+        return None
+    if row.expires_at <= now:
+        await db.delete(row)
+        await db.flush()
+        return None
+    batch = await db.get(Batch, row.batch_id)
+    if batch is None:
+        # Stale pointer: idempotency record outlived its batch. Clean up rather
+        # than 500 on a dangling reference.
+        await db.delete(row)
+        await db.flush()
+        return None
+    return row, batch
+
+
+# --------------------------------------------------------------------------- #
+# Input file parsing & per-line validation
+# --------------------------------------------------------------------------- #
+
+
+def _line_validation_error(line_no: int, exc: ValidationError) -> BatchErrorItem:
+    """Compact error item for a line that failed JSON parse or schema validation.
+
+    Pydantic's ``ValidationError`` string is multi-line and verbose; for a wire
+    response we surface the first error location + type so a caller can fix the
+    offending line without flooding the JSONB payload.
+    """
+    try:
+        first = exc.errors()[0]
+        loc = ".".join(str(p) for p in first.get("loc", ()))
+        msg = first.get("msg", "validation error")
+        detail = f"{msg} (at {loc})" if loc else msg
+    except (IndexError, KeyError):
+        detail = str(exc).split("\n", 1)[0]
+    return BatchErrorItem(
+        code="invalid_request",
+        line=line_no,
+        message=f"Line {line_no}: {detail}",
+    )
+
+
+async def _parse_input_lines(
+    storage: Storage,
+    file_id: str,
+    max_lines: int,
+) -> tuple[list[BatchInputLine], list[BatchErrorItem]]:
+    """Stream-parse an input JSONL file into validated ``BatchInputLine`` objects.
+
+    Returns ``(parsed, errors)``. ``parsed`` is non-empty iff every line parsed
+    cleanly; ``errors`` is non-empty iff at least one line was malformed JSON
+    or failed schema validation. Both are empty only when the file itself is
+    empty (caller raises ``BadRequestError`` for that case).
+
+    Re-enforces ``MAX_LINES_PER_BATCH`` defensively during parse: T6 already
+    caps line count at upload time, but a hand-edited file row pointing at an
+    over-long artifact (or a config bump after upload) must still trip 413 here
+    so the dispatcher never inherits an oversized batch.
+    """
+    parsed: list[BatchInputLine] = []
+    errors: list[BatchErrorItem] = []
+    line_no = 0
+    async for raw in storage.read_lines(file_id, "input"):
+        line_no += 1
+        if line_no > max_lines:
+            raise PayloadTooLargeError(
+                f"Input file exceeds MAX_LINES_PER_BATCH ({max_lines} lines).",
+                code="file_too_large",
+            )
+        # ``read_lines`` strips the trailing newline; a JSONL file with a final
+        # blank line yields "" here, and pydantic's ``model_validate_json``
+        # raises a JSONDecodeError-shaped ValidationError — surface that as a
+        # malformed-line error rather than treating it as a successful empty
+        # line, consistent with spec §3 "fail the whole batch at validation".
+        try:
+            parsed.append(BatchInputLine.model_validate_json(raw))
+        except ValidationError as exc:
+            errors.append(_line_validation_error(line_no, exc))
+    return parsed, errors
+
+
+# --------------------------------------------------------------------------- #
+# Per-line model resolution (raises 400 on missing/bad provider prefix)
+# --------------------------------------------------------------------------- #
+
+
+def _resolve_model_for_line(
+    line: BatchInputLine, known_providers: frozenset[str]
+) -> tuple[str, str]:
+    """Split ``line.body.model`` into ``(provider, upstream_model)``.
+
+    Raises ``BadRequestError`` (``param=model``) when the body has no ``model``
+    key, the prefix is missing, the upstream half is empty, or the provider is
+    unknown to the registry. Per spec §7, models without ``/`` are rejected at
+    create time with a 400 — this is a hard reject, NOT a fail-at-validation
+    row, so callers must invoke this only after the per-line parsing phase and
+    before persisting the batch row.
+    """
+    model = line.body.get("model")
+    if not isinstance(model, str) or not model:
+        raise BadRequestError(
+            "Batch line body is missing the 'model' field.",
+            param="model",
+            code="invalid_model",
+        )
+    provider_key, sep, upstream_model = model.partition("/")
+    if not sep or not provider_key:
+        raise BadRequestError(
+            f"Model '{model}' is missing the required 'provider/' prefix.",
+            param="model",
+            code="invalid_model",
+        )
+    if not upstream_model:
+        raise BadRequestError(
+            f"Model '{model}' is missing the upstream model name after the prefix.",
+            param="model",
+            code="invalid_model",
+        )
+    if provider_key not in known_providers:
+        raise BadRequestError(
+            f"Unknown provider '{provider_key}'.",
+            param="model",
+            code="invalid_model",
+        )
+    return provider_key, upstream_model
+
+
+# --------------------------------------------------------------------------- #
+# POST /v1/batches — create
+# --------------------------------------------------------------------------- #
+
+
+@router.post("")
+async def create_batch(
+    body: BatchCreate,
+    db: DBSession,
+    storage: StorageDep,
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> BatchSchema:
+    """Create a batch from an uploaded JSONL input file (spec §3 create flow)."""
+    now = SystemClock.now()
+    body_dict = body.model_dump(mode="json")
+    body_hash = _canonical_hash(body_dict)
+
+    # --- idempotency: short-circuit on in-TTL match (spec §6 / AGENTS.md §7) ---
+    if idempotency_key is not None:
+        existing = await _lookup_idempotency(db, idempotency_key, now)
+        if existing is not None:
+            idem_row, batch_row = existing
+            if idem_row.body_hash != body_hash:
+                raise ConflictError(
+                    "Idempotency key already in use with a different request body.",
+                    code="idempotency_key_conflict",
+                    param="idempotency_key",
+                )
+            return BatchSchema.from_model(batch_row)
+
+    # --- file lookup + boundary validation (spec §3 step 2) ---
+    file_row = await db.get(FileObject, body.input_file_id)
+    if file_row is None:
+        raise NotFoundError(
+            f"No such file: {body.input_file_id}",
+            param="input_file_id",
+            code="not_found",
+        )
+    if file_row.purpose != "batch":
+        raise BadRequestError(
+            f"File {body.input_file_id} has purpose '{file_row.purpose}'; must be 'batch'.",
+            param="input_file_id",
+            code="invalid_purpose",
+        )
+    # Uploads are atomic in v1 (T6 ``os.replace``), so ``uploaded`` already
+    # means "byte-ready". The spec's "is processed" wording (§3) is satisfied
+    # because processing is synchronous: there is no async-pending state to
+    # wait out. An ``error`` file is the only true reject here.
+    if file_row.status == "error":
+        raise BadRequestError(
+            f"File {body.input_file_id} is in error state and cannot be used.",
+            param="input_file_id",
+            code="file_error",
+        )
+    if file_row.status not in ("uploaded", "processed"):
+        raise BadRequestError(
+            f"File {body.input_file_id} is not ready (status='{file_row.status}').",
+            param="input_file_id",
+            code="file_not_ready",
+        )
+
+    # --- parse + validate each JSONL line (spec §3 step 2) ---
+    parsed_lines, line_errors = await _parse_input_lines(
+        storage, body.input_file_id, settings.max_lines_per_batch
+    )
+
+    if not parsed_lines and not line_errors:
+        # An empty file should have been rejected at upload (T6 writes nothing
+        # for a zero-byte body), but a hand-edited file row pointing at an empty
+        # artefact must still surface 400 here rather than creating a batch
+        # with zero lines.
+        raise BadRequestError(
+            f"Input file {body.input_file_id} contains no batch request lines.",
+            param="input_file_id",
+            code="empty_file",
+        )
+
+    if line_errors:
+        # Spec §3 step 2: "fail the whole batch at validation if **any** line
+        # is malformed JSON / missing required fields." Persist a batch row in
+        # ``failed`` with ``errors.data`` listing offending line numbers; no
+        # ``batch_lines`` rows. The idempotency record is still written so a
+        # retry with the same key + same body returns this same failed batch.
+        batch_row = Batch(
+            endpoint=body.endpoint,
+            input_file_id=body.input_file_id,
+            completion_window=body.completion_window,
+            status="failed",
+            created_at=now,
+            failed_at=now,
+            expires_at=now + timedelta(hours=_COMPLETION_WINDOW_HOURS),
+            errors=BatchErrors(data=line_errors).model_dump(mode="json"),
+            metadata_=body.metadata,
+        )
+        db.add(batch_row)
+        await db.flush()  # populate batch_row.id from the client-side default
+        if idempotency_key is not None:
+            db.add(
+                Idempotency(
+                    key=idempotency_key,
+                    batch_id=batch_row.id,
+                    body_hash=body_hash,
+                    created_at=now,
+                    expires_at=now + timedelta(hours=settings.idempotency_ttl_hours),
+                )
+            )
+        await db.commit()
+        await db.refresh(batch_row)
+        log.info(
+            "batches.create.failed_validation",
+            batch_id=batch_row.id,
+            input_file_id=body.input_file_id,
+            line_errors=len(line_errors),
+        )
+        return BatchSchema.from_model(batch_row)
+
+    # --- all lines parsed cleanly: resolve provider/model per line (spec §7) ---
+    # Raises 400 invalid_request_error (param=model) for missing prefix or
+    # unknown provider BEFORE any batch row is persisted, so a bad-model line
+    # produces a clean reject with no half-batch state to roll back.
+    registry = get_registry()
+    known_providers = frozenset(registry.names())
+    resolved: list[tuple[BatchInputLine, str, str]] = []
+    for line in parsed_lines:
+        provider_key, upstream_model = _resolve_model_for_line(line, known_providers)
+        resolved.append((line, provider_key, upstream_model))
+
+    # --- persist batch (status=validating) + one batch_line per line ---
+    batch_row = Batch(
+        endpoint=body.endpoint,
+        input_file_id=body.input_file_id,
+        completion_window=body.completion_window,
+        status="validating",
+        created_at=now,
+        expires_at=now + timedelta(hours=_COMPLETION_WINDOW_HOURS),
+        metadata_=body.metadata,
+    )
+    db.add(batch_row)
+    await db.flush()  # populate batch_row.id
+    for line_no, (line, provider_key, upstream_model) in enumerate(resolved):
+        db.add(
+            BatchLine(
+                batch_id=batch_row.id,
+                line_no=line_no,
+                custom_id=line.custom_id,
+                method=line.method,
+                url=line.url,
+                body=line.body,
+                provider=provider_key,
+                upstream_model=upstream_model,
+            )
+        )
+
+    if idempotency_key is not None:
+        db.add(
+            Idempotency(
+                key=idempotency_key,
+                batch_id=batch_row.id,
+                body_hash=body_hash,
+                created_at=now,
+                expires_at=now + timedelta(hours=settings.idempotency_ttl_hours),
+            )
+        )
+    await db.commit()
+    await db.refresh(batch_row)
+    log.info(
+        "batches.create.validating",
+        batch_id=batch_row.id,
+        input_file_id=body.input_file_id,
+        line_count=len(resolved),
+    )
+    return BatchSchema.from_model(batch_row)
+
+
+__all__ = ["router"]

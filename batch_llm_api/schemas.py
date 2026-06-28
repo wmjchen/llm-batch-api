@@ -213,3 +213,25 @@ class BatchInputLine(BaseModel):
     method: str
     url: str
     body: dict[str, Any]
+
+
+class BatchCreate(BaseModel):
+    """Request body for ``POST /v1/batches`` — mirrors ``openai.types.batch_create_params``.
+
+    Spec §7 restricts v1 upstreams to ``/v1/chat/completions`` and ``/v1/embeddings``;
+    the wider OpenAI enum is rejected at the boundary via ``Literal`` so a stock
+    client targeting an unsupported endpoint gets the same 422 shape FastAPI emits
+    for any schema-violating body. ``completion_window`` is locked to ``"24h"``
+    (spec §6: only ``24h`` is accepted, reject others at create).
+
+    The ``Idempotency-Key`` extension (spec §1) is a request **header**, not a
+    body field, so the route reads it via ``Header()`` — it never appears in
+    ``model_dump()`` and therefore never enters the body-hash digest.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    input_file_id: str
+    endpoint: Literal["/v1/chat/completions", "/v1/embeddings"]
+    completion_window: Literal["24h"]
+    metadata: dict[str, str] | None = None

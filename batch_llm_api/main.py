@@ -16,6 +16,7 @@ import structlog
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from batch_llm_api.api.batches import router as batches_router
 from batch_llm_api.api.files import router as files_router
 from batch_llm_api.api.health import router as health_router
 from batch_llm_api.config import settings
@@ -62,8 +63,11 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(title="batch-llm-api", version="0.1.0", lifespan=lifespan)
 app.include_router(health_router)
-# Mount /v1/files before the /v1/* catch-all proxy (T15) so it isn't shadowed
-# (spec §4 route ordering). Order matters because the catch-all is a prefix match.
+# Mount /v1/batches and /v1/files before the /v1/* catch-all proxy (T15) so
+# they aren't shadowed (spec §4 route ordering). Order matters because the
+# catch-all is a prefix match; both batch and file routers declare distinct
+# prefixes that would otherwise be swallowed by /v1/*.
+app.include_router(batches_router)
 app.include_router(files_router)
 
 
