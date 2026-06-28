@@ -345,9 +345,9 @@ class LimiterRegistry:
         self._clock = clock
         self._limiters: dict[tuple[str, int], tuple[RpsLimiter, TpmLimiter]] = {}
 
-    def for_key(self, provider: str, key_index: int, rps: float, tpm: int) -> tuple[
-        RpsLimiter, TpmLimiter
-    ]:
+    def for_key(
+        self, provider: str, key_index: int, rps: float, tpm: int
+    ) -> tuple[RpsLimiter, TpmLimiter]:
         """Return (creating if needed) the limiter pair for a given key slot."""
         k = (provider, key_index)
         pair = self._limiters.get(k)
@@ -378,9 +378,7 @@ def get_limiters() -> LimiterRegistry:
     direct assignment rather than monkey-patching.
     """
     if _limiters is None:
-        raise RuntimeError(
-            "limiter registry not initialized; call set_limiters() at startup"
-        )
+        raise RuntimeError("limiter registry not initialized; call set_limiters() at startup")
     return _limiters
 
 

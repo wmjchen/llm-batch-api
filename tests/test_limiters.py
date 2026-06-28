@@ -380,9 +380,7 @@ def test_registry_limiters_inherit_provider_budget() -> None:
     reg = LimiterRegistry(FakeClock())
     rps, tpm = reg.for_key("openai", 0, rps=0.83, tpm=25000)
     assert rps._rps == 0.83
-    assert math.isclose(
-        rps._min_interval.total_seconds() * 1000, math.ceil(1000 / 0.83)
-    )
+    assert math.isclose(rps._min_interval.total_seconds() * 1000, math.ceil(1000 / 0.83))
     assert tpm._tpm == 25000
 
 
@@ -392,6 +390,7 @@ def test_registry_limiters_inherit_provider_budget() -> None:
 def test_get_limiters_before_set_raises() -> None:
     # Clear any singleton set by an earlier test in the same session.
     from batch_llm_api import limiters as mod
+
     mod._limiters = None
     with pytest.raises(RuntimeError, match="not initialized"):
         get_limiters()
@@ -399,6 +398,7 @@ def test_get_limiters_before_set_raises() -> None:
 
 def test_set_get_limiters_round_trip() -> None:
     from batch_llm_api import limiters as mod
+
     reg = LimiterRegistry(FakeClock())
     set_limiters(reg)
     assert get_limiters() is reg

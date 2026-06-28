@@ -8,10 +8,12 @@ view. Those mounts arrive in later tasks.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
+import httpx
 import structlog
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -20,7 +22,9 @@ from batch_llm_api.api.batches import router as batches_router
 from batch_llm_api.api.files import router as files_router
 from batch_llm_api.api.health import router as health_router
 from batch_llm_api.config import settings
+from batch_llm_api.dispatch.worker import Worker
 from batch_llm_api.errors import BatchAPIError
+from batch_llm_api.limiters import LimiterRegistry, SystemClock, set_limiters
 from batch_llm_api.providers import ProviderConfigError, load_providers, set_registry
 from batch_llm_api.storage import get_storage
 
@@ -53,11 +57,33 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         log.error("providers.load_failed", error=str(exc))
         raise
     set_registry(registry)
+
+    # Per-key RPS/TPM limiters must be initialized before the worker starts
+    # (get_limiters() raises RuntimeError if not set).  Single shared clock so
+    # RPS pacing, TPM windows, and paused_until share one time source.
+    clock = SystemClock()
+    set_limiters(LimiterRegistry(clock))
+
     # Bootstrap the storage directories once on startup so the first request
     # never pays the mkdir cost and a missing root is caught at boot, not mid-upload.
     await get_storage().ensure_dirs()
     log.info("service.starting", worker_concurrency=settings.worker_concurrency)
-    yield
+
+    # Spawn the dispatcher worker (spec §8: one process, WORKER_CONCURRENCY
+    # concurrent batch-tasks).  The poll loop is the interim scheduler; T14
+    # adds expiry sweep + startup scan alongside it.
+    worker = Worker(
+        client=httpx.AsyncClient(timeout=httpx.Timeout(120.0)),
+        clock=clock,
+    )
+    worker_task = asyncio.create_task(worker.run(), name="dispatch-worker")
+    try:
+        yield
+    finally:
+        await worker.stop()
+        worker_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await worker_task
     log.info("service.stopping")
 
 

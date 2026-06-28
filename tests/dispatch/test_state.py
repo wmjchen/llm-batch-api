@@ -38,9 +38,7 @@ async def _refetch_batch(session, batch_id: str) -> Batch:  # type: ignore[no-un
     a committed UPDATE."""
     return (
         await session.execute(
-            select(Batch)
-            .where(Batch.id == batch_id)
-            .execution_options(populate_existing=True)
+            select(Batch).where(Batch.id == batch_id).execution_options(populate_existing=True)
         )
     ).scalar_one()
 
@@ -83,8 +81,10 @@ async def _make_batch(
 
 async def _fresh_line_id(session, batch_id: str) -> str:  # type: ignore[no-untyped-def]
     line = (
-        await session.execute(select(BatchLine).where(BatchLine.batch_id == batch_id))
-    ).scalars().first()
+        (await session.execute(select(BatchLine).where(BatchLine.batch_id == batch_id)))
+        .scalars()
+        .first()
+    )
     assert line is not None
     return line.id
 
@@ -296,15 +296,23 @@ async def test_claim_isolates_batches(session) -> None:  # type: ignore[no-untyp
     assert line.batch_id == a.id
     # Batch A's claim must not consume a line from Batch B.
     remaining_a = (
-        await session.execute(
-            select(BatchLine).where(BatchLine.batch_id == a.id, BatchLine.status == "pending")
+        (
+            await session.execute(
+                select(BatchLine).where(BatchLine.batch_id == a.id, BatchLine.status == "pending")
+            )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     remaining_b = (
-        await session.execute(
-            select(BatchLine).where(BatchLine.batch_id == b.id, BatchLine.status == "pending")
+        (
+            await session.execute(
+                select(BatchLine).where(BatchLine.batch_id == b.id, BatchLine.status == "pending")
+            )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     assert remaining_a == []
     assert len(remaining_b) == 1
 

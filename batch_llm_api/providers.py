@@ -103,8 +103,7 @@ class ProviderRegistry:
         # profile with its origin position here rather than re-deriving it via
         # ``list.index`` (which would collide on duplicate key declarations).
         self._key_cycles: dict[str, deque[tuple[KeyProfile, int]]] = {
-            name: deque((kp, i) for i, kp in enumerate(p.keys))
-            for name, p in providers.items()
+            name: deque((kp, i) for i, kp in enumerate(p.keys)) for name, p in providers.items()
         }
 
     def names(self) -> list[str]:

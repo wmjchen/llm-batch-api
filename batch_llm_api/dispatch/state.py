@@ -35,7 +35,7 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 import structlog
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -72,9 +72,7 @@ async def transition(
     """
     values: dict[str, Any] = {"status": to_status}
     values.update(extra_values)
-    stmt = (
-        update(model).where(model.id == row_id, model.status == from_status).values(**values)
-    )
+    stmt = update(model).where(model.id == row_id, model.status == from_status).values(**values)
     result = cast(CursorResult[Any], await session.execute(stmt))
     await session.commit()
     updated = result.rowcount == 1
@@ -100,8 +98,12 @@ async def batch_to_in_progress(
 ) -> bool:
     """``validating → in_progress`` — dispatcher pickup of a freshly created batch."""
     return await transition(
-        session, Batch, batch_id,
-        from_status="validating", to_status="in_progress", now=now,
+        session,
+        Batch,
+        batch_id,
+        from_status="validating",
+        to_status="in_progress",
+        now=now,
         in_progress_at=_now(now),
     )
 
@@ -114,8 +116,12 @@ async def batch_to_failed_validation(
 ) -> bool:
     """``validating → failed`` — validation rejected a line or the batch."""
     return await transition(
-        session, Batch, batch_id,
-        from_status="validating", to_status="failed", now=now,
+        session,
+        Batch,
+        batch_id,
+        from_status="validating",
+        to_status="failed",
+        now=now,
         failed_at=_now(now),
     )
 
@@ -128,8 +134,12 @@ async def batch_to_finalizing(
 ) -> bool:
     """``in_progress → finalizing`` — all lines resolved, assembling output/error JSONL."""
     return await transition(
-        session, Batch, batch_id,
-        from_status="in_progress", to_status="finalizing", now=now,
+        session,
+        Batch,
+        batch_id,
+        from_status="in_progress",
+        to_status="finalizing",
+        now=now,
         finalizing_at=_now(now),
     )
 
@@ -142,8 +152,12 @@ async def batch_to_completed(
 ) -> bool:
     """``finalizing → completed`` — terminal success state, output/error files uploaded."""
     return await transition(
-        session, Batch, batch_id,
-        from_status="finalizing", to_status="completed", now=now,
+        session,
+        Batch,
+        batch_id,
+        from_status="finalizing",
+        to_status="completed",
+        now=now,
         completed_at=_now(now),
     )
 
@@ -156,8 +170,12 @@ async def batch_to_cancelling(
 ) -> bool:
     """``in_progress → cancelling`` — cancel requested mid-dispatch."""
     return await transition(
-        session, Batch, batch_id,
-        from_status="in_progress", to_status="cancelling", now=now,
+        session,
+        Batch,
+        batch_id,
+        from_status="in_progress",
+        to_status="cancelling",
+        now=now,
         cancelling_at=_now(now),
     )
 
@@ -170,8 +188,12 @@ async def batch_to_cancelled(
 ) -> bool:
     """``cancelling → cancelled`` — terminal cancelled state (remaining pendings flip)."""
     return await transition(
-        session, Batch, batch_id,
-        from_status="cancelling", to_status="cancelled", now=now,
+        session,
+        Batch,
+        batch_id,
+        from_status="cancelling",
+        to_status="cancelled",
+        now=now,
         cancelled_at=_now(now),
     )
 
@@ -184,8 +206,12 @@ async def batch_to_failed_service_restart(
 ) -> bool:
     """``in_progress → failed`` — startup scan only (spec §3 non-goal: resume-on-restart)."""
     return await transition(
-        session, Batch, batch_id,
-        from_status="in_progress", to_status="failed", now=now,
+        session,
+        Batch,
+        batch_id,
+        from_status="in_progress",
+        to_status="failed",
+        now=now,
         failed_at=_now(now),
     )
 
@@ -198,8 +224,12 @@ async def batch_to_expired(
 ) -> bool:
     """``in_progress → expired`` — periodic sweep found ``expires_at < now``."""
     return await transition(
-        session, Batch, batch_id,
-        from_status="in_progress", to_status="expired", now=now,
+        session,
+        Batch,
+        batch_id,
+        from_status="in_progress",
+        to_status="expired",
+        now=now,
         expired_at=_now(now),
     )
 
@@ -274,6 +304,54 @@ async def claim_pending_line(
     return line
 
 
+async def find_in_progress_line(
+    session: AsyncSession,
+    batch_id: str,
+) -> BatchLine | None:
+    """Find an ``in_progress`` line left behind by a pause (resume case).
+
+    At v1 (single dispatcher process, one batch-task at a time per batch),
+    there is at most one such line — the one claimed then abandoned when the
+    batch paused due to TPM exhaustion or retry-cap (spec §3.5/§3.8).  On
+    resume the worker re-dispatches it from the top of ``dispatch_line``
+    (RPS pace → TPM reserve → send).
+
+    Read-only SELECT (no ``FOR UPDATE``): the batch is ``in_progress`` and
+    the worker owns it exclusively, so there is no contention to guard
+    against.  The state machine forbids ``in_progress → pending`` so the line
+    cannot be reset; the only legal exits are ``completed``/``failed``/
+    ``cancelled``, all driven by the dispatcher.
+    """
+    stmt = (
+        select(BatchLine)
+        .where(BatchLine.batch_id == batch_id, BatchLine.status == "in_progress")
+        .order_by(BatchLine.line_no)
+        .limit(1)
+    )
+    return (await session.execute(stmt)).scalar_one_or_none()
+
+
+async def count_unresolved_lines(
+    session: AsyncSession,
+    batch_id: str,
+) -> int:
+    """Count ``pending`` + ``in_progress`` lines for a batch.
+
+    The worker calls this after a loop exit to decide whether to finalise
+    (zero unresolved → ``finalizing``) or simply return (still paused, lines
+    remain).
+    """
+    stmt = (
+        select(func.count())
+        .select_from(BatchLine)
+        .where(
+            BatchLine.batch_id == batch_id,
+            BatchLine.status.in_(["pending", "in_progress"]),
+        )
+    )
+    return (await session.execute(stmt)).scalar() or 0
+
+
 async def line_to_completed(
     session: AsyncSession,
     line_id: str,
@@ -285,8 +363,11 @@ async def line_to_completed(
     if response is not None:
         values["response"] = response
     return await transition(
-        session, BatchLine, line_id,
-        from_status="in_progress", to_status="completed",
+        session,
+        BatchLine,
+        line_id,
+        from_status="in_progress",
+        to_status="completed",
         **values,
     )
 
@@ -302,8 +383,11 @@ async def line_to_failed(
     if error is not None:
         values["error"] = error
     return await transition(
-        session, BatchLine, line_id,
-        from_status="in_progress", to_status="failed",
+        session,
+        BatchLine,
+        line_id,
+        from_status="in_progress",
+        to_status="failed",
         **values,
     )
 
@@ -311,8 +395,11 @@ async def line_to_failed(
 async def line_to_cancelled(session: AsyncSession, line_id: str) -> bool:
     """``in_progress → cancelled`` — claimed line cancelled mid-flight."""
     return await transition(
-        session, BatchLine, line_id,
-        from_status="in_progress", to_status="cancelled",
+        session,
+        BatchLine,
+        line_id,
+        from_status="in_progress",
+        to_status="cancelled",
     )
 
 
@@ -354,6 +441,8 @@ __all__ = [
     "cancel_remaining_pending",
     "claim_pending_line",
     "clear_paused",
+    "count_unresolved_lines",
+    "find_in_progress_line",
     "line_to_cancelled",
     "line_to_completed",
     "line_to_failed",
