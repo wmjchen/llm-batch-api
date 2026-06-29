@@ -201,6 +201,41 @@ async def test_dispatch_line_2xx_completes(session) -> None:  # type: ignore[no-
 
 
 @respx.mock
+async def test_dispatch_line_strips_provider_prefix_from_upstream_body(
+    session,
+) -> None:  # type: ignore[no-untyped-def]
+    """Spec §3.2: the ``provider/`` prefix is for our resolution only; the
+    upstream must receive the stripped model. Persisted ``body.model`` keeps
+    the caller's prefix unchanged (the row is the source of truth for the
+    request as submitted)."""
+    clock = FakeClock()
+    _setup_registries(clock)
+
+    batch = await _make_batch(session, status="in_progress", line_count=1)
+    line = await state.claim_pending_line(session, batch.id)
+    assert line is not None
+
+    route = respx.post(_UPSTREAM_URL).mock(return_value=_upstream_response(200))
+
+    client = httpx.AsyncClient()
+    outcome = await dispatch_line(line, session=session, client=client, clock=clock)
+    await client.aclose()
+
+    assert outcome is LineOutcome.COMPLETED
+    assert route.called
+    sent_body = route.calls[0].request.read()
+    import json
+
+    sent_model = json.loads(sent_body)["model"]
+    assert sent_model == "gpt-4o-mini", (
+        f"upstream received model={sent_model!r}; the provider/ prefix must be stripped"
+    )
+    # The persisted body is untouched — it's the caller's request, not ours.
+    refetched = await _refetch(session, BatchLine, line.id)
+    assert refetched.body["model"] == "openai/gpt-4o-mini"
+
+
+@respx.mock
 async def test_dispatch_line_4xx_permanent_failure(session) -> None:  # type: ignore[no-untyped-def]
     """4xx non-429 → record error, mark failed, no retry."""
     clock = FakeClock()

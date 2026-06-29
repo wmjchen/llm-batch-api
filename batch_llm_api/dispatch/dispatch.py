@@ -115,8 +115,14 @@ async def dispatch_line(
     url = str(httpx.URL(resolved.base_url).copy_with(path=line.url))
     headers = {"Authorization": f"Bearer {resolved.key.get_secret_value()}"}
 
+    # The caller's body.model carries the ``provider/`` prefix (spec §3.2);
+    # resolution already split it into ``line.upstream_model``. The upstream
+    # never sees our prefix — send a shallow copy with the stripped model so
+    # we never mutate the persisted ``line.body``.
+    upstream_body = {**line.body, "model": resolved.upstream_model}
+
     for attempt in range(len(_RETRY_DELAYS) + 1):  # initial send + retries
-        response = await client.post(url, json=line.body, headers=headers)
+        response = await client.post(url, json=upstream_body, headers=headers)
 
         # --- 2xx: reconcile + complete (spec §3 step 7) ---
         if 200 <= response.status_code < 300:
