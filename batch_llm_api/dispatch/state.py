@@ -113,8 +113,19 @@ async def batch_to_failed_validation(
     batch_id: str,
     *,
     now: datetime | None = None,
+    errors: dict[str, Any] | None = None,
 ) -> bool:
-    """``validating → failed`` — validation rejected a line or the batch."""
+    """``validating → failed`` — validation rejected a line or the batch.
+
+    Also the legal recovery edge for a ``validating`` batch found on a startup
+    scan after a crash (spec §6: resume across restarts is an explicit
+    non-goal). ``errors`` is the OpenAI-shaped ``{object, data: [...]}``
+    envelope; the startup scan passes ``service_restart`` here so a caller
+    retrieving the batch sees why it failed.
+    """
+    extra: dict[str, Any] = {"failed_at": _now(now)}
+    if errors is not None:
+        extra["errors"] = errors
     return await transition(
         session,
         Batch,
@@ -122,7 +133,7 @@ async def batch_to_failed_validation(
         from_status="validating",
         to_status="failed",
         now=now,
-        failed_at=_now(now),
+        **extra,
     )
 
 
@@ -203,8 +214,17 @@ async def batch_to_failed_service_restart(
     batch_id: str,
     *,
     now: datetime | None = None,
+    errors: dict[str, Any] | None = None,
 ) -> bool:
-    """``in_progress → failed`` — startup scan only (spec §3 non-goal: resume-on-restart)."""
+    """``in_progress → failed`` — startup scan only (spec §3 non-goal: resume-on-restart).
+
+    ``errors`` defaults to a ``service_restart`` envelope when the startup
+    scan calls this without an explicit one; pass one explicitly to override
+    the message (e.g. a richer reason) while staying on the same legal edge.
+    """
+    extra: dict[str, Any] = {"failed_at": _now(now)}
+    if errors is not None:
+        extra["errors"] = errors
     return await transition(
         session,
         Batch,
@@ -212,7 +232,7 @@ async def batch_to_failed_service_restart(
         from_status="in_progress",
         to_status="failed",
         now=now,
-        failed_at=_now(now),
+        **extra,
     )
 
 
