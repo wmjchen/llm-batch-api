@@ -21,6 +21,8 @@ from fastapi.responses import JSONResponse
 from batch_llm_api.api.batches import router as batches_router
 from batch_llm_api.api.files import router as files_router
 from batch_llm_api.api.health import router as health_router
+from batch_llm_api.api.proxy import router as proxy_router
+from batch_llm_api.api.proxy import set_proxy_client
 from batch_llm_api.config import settings
 from batch_llm_api.dispatch.scheduler import Scheduler
 from batch_llm_api.dispatch.worker import Worker
@@ -86,11 +88,18 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     )
     worker_task = asyncio.create_task(worker.run(), name="dispatch-worker")
     sweep_task = asyncio.create_task(scheduler.run(), name="scheduler-sweep")
+
+    # Proxy upstream client — separate from the dispatcher's so the unthrottled
+    # proxy path never contends with batch dispatch for connection slots.
+    proxy_client = httpx.AsyncClient(timeout=httpx.Timeout(120.0))
+    set_proxy_client(proxy_client)
+
     try:
         yield
     finally:
         await worker.stop()
         await scheduler.stop()
+        await proxy_client.aclose()
         worker_task.cancel()
         sweep_task.cancel()
         with suppress(asyncio.CancelledError):
@@ -108,6 +117,9 @@ app.include_router(health_router)
 # prefixes that would otherwise be swallowed by /v1/*.
 app.include_router(batches_router)
 app.include_router(files_router)
+# Mount the /v1/* catch-all proxy LAST so /v1/batches and /v1/files (mounted
+# above) are never shadowed by the prefix match (spec §4 route ordering).
+app.include_router(proxy_router)
 
 
 @app.exception_handler(BatchAPIError)
