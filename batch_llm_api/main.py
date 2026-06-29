@@ -75,6 +75,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     worker = Worker(
         client=httpx.AsyncClient(timeout=httpx.Timeout(120.0)),
         clock=clock,
+        storage=get_storage(),
     )
     worker_task = asyncio.create_task(worker.run(), name="dispatch-worker")
     try:

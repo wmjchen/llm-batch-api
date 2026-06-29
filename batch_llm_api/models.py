@@ -104,8 +104,10 @@ class FileObject(Base):
 class BatchLine(Base):
     __tablename__ = "batch_lines"
 
+    # ``batch_req_`` prefix matches the OpenAI output/error JSONL ``id`` field
+    # so the row id doubles as the line's wire id at finalize time (T13).
     id: Mapped[str] = mapped_column(
-        String(64), primary_key=True, default=lambda: _gen_id("batch_line")
+        String(64), primary_key=True, default=lambda: _gen_id("batch_req")
     )
     batch_id: Mapped[str] = mapped_column(
         String(64), ForeignKey("batches.id", ondelete="CASCADE"), nullable=False

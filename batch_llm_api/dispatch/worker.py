@@ -31,8 +31,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from batch_llm_api.config import settings
 from batch_llm_api.dispatch import state
 from batch_llm_api.dispatch.dispatch import LineOutcome, dispatch_line
+from batch_llm_api.dispatch.finalize import finalize_batch
 from batch_llm_api.limiters import Clock
 from batch_llm_api.models import Batch
+from batch_llm_api.storage import Storage
 
 log = structlog.get_logger(__name__)
 
@@ -60,11 +62,13 @@ class Worker:
         *,
         client: httpx.AsyncClient,
         clock: Clock,
+        storage: Storage,
         concurrency: int | None = None,
         session_maker: async_sessionmaker[AsyncSession] | None = None,
     ) -> None:
         self._client = client
         self._clock = clock
+        self._storage = storage
         self._semaphore = asyncio.Semaphore(concurrency or settings.worker_concurrency)
         self._in_flight: set[str] = set()
         self._tasks: set[asyncio.Task[None]] = set()
@@ -208,13 +212,15 @@ class Worker:
             if line is None:
                 line = await state.find_in_progress_line(session, batch_id)
             if line is None:
-                # All lines resolved → finalise (T13 hooks here).
+                # All lines resolved → finalise (T13): assemble output/error
+                # JSONL, insert file rows, transition → completed.
                 await state.batch_to_finalizing(
                     session,
                     batch_id,
                     now=self._clock.now(),
                 )
                 log.info("worker.batch_finalizing", batch_id=batch_id)
+                await finalize_batch(session, batch_id, self._storage, now=self._clock.now())
                 return
 
             outcome = await dispatch_line(

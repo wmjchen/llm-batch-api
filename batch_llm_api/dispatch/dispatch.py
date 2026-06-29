@@ -125,7 +125,7 @@ async def dispatch_line(
             await state.line_to_completed(
                 session,
                 line.id,
-                response=_safe_json(response),
+                response=_build_response_envelope(response),
             )
             return LineOutcome.COMPLETED
 
@@ -238,7 +238,11 @@ def _extract_usage(response: httpx.Response) -> int | None:
 def _extract_error(response: httpx.Response) -> dict[str, Any]:
     """Extract an OpenAI-shaped error dict from an upstream error response.
 
-    T13 reads this back to assemble ``batch_errors.jsonl``.
+    Normalizes to the ``batch_errors.jsonl`` shape (``{code, message}``) so
+    T13 can write the row verbatim. The OpenAI output error envelope has two
+    fields — ``code`` and ``message`` — so we synthesize ``code`` from the
+    status code when the upstream body omits one, and truncate ``message``
+    defensively (an unbounded upstream body shouldn't bloat the JSONL).
     """
     try:
         body = response.json()
@@ -247,27 +251,51 @@ def _extract_error(response: httpx.Response) -> dict[str, Any]:
             "code": str(response.status_code),
             "message": response.text[:500] or f"HTTP {response.status_code}",
         }
+    source: dict[str, Any] | None = None
     if isinstance(body, dict):
         # Standard OpenAI envelope: ``{"error": {...}}``
         err = body.get("error")
         if isinstance(err, dict):
-            return err
+            source = err
         # Bare error dict
-        if "message" in body:
-            return body
-    return {
-        "code": str(response.status_code),
-        "message": str(body)[:500],
-    }
+        elif "message" in body:
+            source = body
+    if source is None:
+        return {
+            "code": str(response.status_code),
+            "message": str(body)[:500],
+        }
+    # Carry through any extra fields the caller's upstream sent (``type``,
+    # ``param``) so the error file round-trips richer upstream errors, but
+    # guarantee the two OpenAI-required fields are present.
+    normalized = dict(source)
+    normalized["code"] = source.get("code") or str(response.status_code)
+    msg = source.get("message")
+    normalized["message"] = str(msg)[:500] if msg is not None else f"HTTP {response.status_code}"
+    return normalized
 
 
-def _safe_json(response: httpx.Response) -> dict[str, Any]:
-    """Parse the response body as JSON, falling back to a minimal dict."""
+def _build_response_envelope(response: httpx.Response) -> dict[str, Any]:
+    """Assemble the ``response`` object for ``batch_results.jsonl`` (T13).
+
+    OpenAI's output line carries ``{"status_code", "request_id", "body"}``;
+    we store this exact envelope on the completed ``batch_line.response`` so
+    finalize-time assembly doesn't need to re-hit the upstream. ``request_id``
+    comes from the upstream's ``openai-request-id`` header (OpenAI's
+    convention) with a fallback to ``x-request-id``; absent → ``None`` which
+    the wire emits as JSON null.
+    """
+    request_id = response.headers.get("openai-request-id") or response.headers.get("x-request-id")
+    body: Any
     try:
         body = response.json()
     except Exception:
-        return {"status_code": response.status_code, "body": response.text[:500]}
-    return body if isinstance(body, dict) else {"body": body}
+        body = response.text[:500]
+    return {
+        "status_code": response.status_code,
+        "request_id": request_id,
+        "body": body if isinstance(body, dict) else {"body": body},
+    }
 
 
 __all__ = [

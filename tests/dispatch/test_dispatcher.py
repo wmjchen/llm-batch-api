@@ -14,6 +14,7 @@ Two key spec invariants are proven:
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import httpx
 import pytest
@@ -33,6 +34,7 @@ from batch_llm_api.providers import (
     ProviderRegistry,
     set_registry,
 )
+from batch_llm_api.storage import Storage, StorageLimits
 
 pytestmark = pytest.mark.asyncio
 
@@ -125,16 +127,30 @@ async def _refetch(session, model, row_id):  # type: ignore[no-untyped-def]
     ).scalar_one()
 
 
+@pytest.fixture
+def tmp_storage(tmp_path) -> Storage:  # type: ignore[no-untyped-def]
+    """A Storage rooted at a per-test tmp dir so finalize writes land safely."""
+    s = Storage(Path(tmp_path), StorageLimits(max_bytes=10 * 1024 * 1024, max_lines=10_000))
+    return s
+
+
 def _make_worker(  # type: ignore[no-untyped-def]
     engine,
     clock,
+    tmp_storage,
     *,
     concurrency: int = 1,
 ) -> Worker:
-    """Build a Worker whose session_maker points at the test engine."""
+    """Build a Worker whose session_maker + storage point at the test engine/fs.
+
+    Each test must ``await tmp_storage.ensure_dirs()`` before (or rely on
+    ``finalize_batch`` being the only FS touchpoint — finalize writes to
+    ``output/`` and ``error/`` which ``ensure_dirs`` would normally prepare).
+    """
     return Worker(
         client=httpx.AsyncClient(),
         clock=clock,
+        storage=tmp_storage,
         concurrency=concurrency,
         session_maker=async_sessionmaker(engine, expire_on_commit=False),
     )
@@ -179,7 +195,9 @@ async def test_dispatch_line_2xx_completes(session) -> None:  # type: ignore[no-
     fetched = await _refetch(session, BatchLine, line.id)
     assert fetched.status == "completed"
     assert fetched.response is not None
-    assert fetched.response["id"] == "chatcmpl-test"
+    # T13: the stored response is the OpenAI output envelope, not the bare body.
+    assert fetched.response["status_code"] == 200
+    assert fetched.response["body"]["id"] == "chatcmpl-test"
 
 
 @respx.mock
@@ -325,10 +343,11 @@ async def test_dispatch_line_tpm_pause(session) -> None:  # type: ignore[no-unty
 
 
 @respx.mock
-async def test_worker_completes_batch_to_finalizing(session, engine) -> None:  # type: ignore[no-untyped-def]
-    """Multi-line batch: mix of 2xx and 4xx → finalizing when all resolved."""
+async def test_worker_completes_batch_to_finalizing(session, engine, tmp_storage) -> None:  # type: ignore[no-untyped-def]
+    """Multi-line batch: mix of 2xx and 4xx → completed (T13 finalize)."""
     clock = FakeClock()
     _setup_registries(clock)
+    await tmp_storage.ensure_dirs()
 
     batch = await _make_batch(session, status="validating", line_count=3)
 
@@ -340,11 +359,16 @@ async def test_worker_completes_batch_to_finalizing(session, engine) -> None:  #
         ]
     )
 
-    worker = _make_worker(engine, clock)
+    worker = _make_worker(engine, clock, tmp_storage)
     await worker.process_batch(batch.id)
 
     fetched_batch = await _refetch(session, Batch, batch.id)
-    assert fetched_batch.status == "finalizing"
+    assert fetched_batch.status == "completed"
+    assert fetched_batch.output_file_id is not None
+    assert fetched_batch.error_file_id is not None  # one line failed
+    assert fetched_batch.request_counts_total == 3
+    assert fetched_batch.request_counts_completed == 2
+    assert fetched_batch.request_counts_failed == 1
 
     lines = (
         (
@@ -365,7 +389,7 @@ async def test_worker_completes_batch_to_finalizing(session, engine) -> None:  #
 
 
 @respx.mock
-async def test_worker_skips_non_in_progress_batch(session, engine) -> None:  # type: ignore[no-untyped-def]
+async def test_worker_skips_non_in_progress_batch(session, engine, tmp_storage) -> None:  # type: ignore[no-untyped-def]
     """process_batch is a no-op for a cancelled batch."""
     clock = FakeClock()
     _setup_registries(clock)
@@ -374,7 +398,7 @@ async def test_worker_skips_non_in_progress_batch(session, engine) -> None:  # t
 
     route = respx.post(_UPSTREAM_URL).mock(return_value=_upstream_response(200))
 
-    worker = _make_worker(engine, clock)
+    worker = _make_worker(engine, clock, tmp_storage)
     await worker.process_batch(batch.id)
     await worker._client.aclose()
 
@@ -382,7 +406,7 @@ async def test_worker_skips_non_in_progress_batch(session, engine) -> None:  # t
 
 
 @respx.mock
-async def test_worker_cancel_between_lines(session, engine) -> None:  # type: ignore[no-untyped-def]
+async def test_worker_cancel_between_lines(session, engine, tmp_storage) -> None:  # type: ignore[no-untyped-def]
     """Cancel mid-flight: dispatcher sees non-in_progress status and stops."""
     clock = FakeClock()
     _setup_registries(clock)
@@ -406,7 +430,7 @@ async def test_worker_cancel_between_lines(session, engine) -> None:  # type: ig
 
     respx.post(_UPSTREAM_URL).mock(side_effect=side_effect)
 
-    worker = _make_worker(engine, clock)
+    worker = _make_worker(engine, clock, tmp_storage)
     await worker.process_batch(batch.id)
     await worker._client.aclose()
 
@@ -417,7 +441,7 @@ async def test_worker_cancel_between_lines(session, engine) -> None:  # type: ig
 
 
 @respx.mock
-async def test_worker_tpm_pause_releases_slot(session, engine) -> None:  # type: ignore[no-untyped-def]
+async def test_worker_tpm_pause_releases_slot(session, engine, tmp_storage) -> None:  # type: ignore[no-untyped-def]
     """US-5: TPM pause releases the worker slot so another batch progresses."""
     clock = FakeClock()
     # tpm=1 means any non-trivial estimate will be rejected on reserve.
@@ -428,7 +452,7 @@ async def test_worker_tpm_pause_releases_slot(session, engine) -> None:  # type:
 
     route_b = respx.post(_UPSTREAM_URL).mock(return_value=_upstream_response(200))
 
-    worker = _make_worker(engine, clock, concurrency=1)
+    worker = _make_worker(engine, clock, tmp_storage, concurrency=1)
 
     # process_batch for A pauses (TPM exhausted).  The slot should be
     # released so B can proceed even though concurrency=1.
@@ -449,10 +473,11 @@ async def test_worker_tpm_pause_releases_slot(session, engine) -> None:  # type:
 
 
 @respx.mock
-async def test_worker_pause_then_resume(session, engine) -> None:  # type: ignore[no-untyped-def]
-    """Pause on 5xx exhaustion → clock advances → resume completes the line."""
+async def test_worker_pause_then_resume(session, engine, tmp_storage) -> None:  # type: ignore[no-untyped-def]
+    """Pause on 5xx exhaustion → clock advances → resume completes the batch."""
     clock = FakeClock()
     _setup_registries(clock)
+    await tmp_storage.ensure_dirs()
 
     batch = await _make_batch(session, status="validating", line_count=1)
 
@@ -467,7 +492,7 @@ async def test_worker_pause_then_resume(session, engine) -> None:  # type: ignor
 
     respx.post(_UPSTREAM_URL).mock(side_effect=side_effect)
 
-    worker = _make_worker(engine, clock)
+    worker = _make_worker(engine, clock, tmp_storage)
 
     # First run: pauses after backoff exhaustion.
     await worker.process_batch(batch.id)
@@ -484,11 +509,12 @@ async def test_worker_pause_then_resume(session, engine) -> None:  # type: ignor
     respx.clear()
     respx.post(_UPSTREAM_URL).mock(return_value=_upstream_response(200))
 
-    # Second run: clears paused_until, re-dispatches the in_progress line.
+    # Second run: clears paused_until, re-dispatches the in_progress line,
+    # then finalizes (T13) → completed.
     await worker.process_batch(batch.id)
 
     fetched = await _refetch(session, Batch, batch.id)
-    assert fetched.status == "finalizing"
+    assert fetched.status == "completed"
     assert fetched.paused_until is None
 
     line = await _refetch(session, BatchLine, (await _first_line_id(session, batch.id)))
@@ -515,10 +541,11 @@ async def _first_line_id(session, batch_id: str) -> str:  # type: ignore[no-unty
 
 
 @respx.mock
-async def test_us2_rps_pacing_holds_interval(session, engine) -> None:  # type: ignore[no-untyped-def]
+async def test_us2_rps_pacing_holds_interval(session, engine, tmp_storage) -> None:  # type: ignore[no-untyped-def]
     """US-2: observed upstream rate ≤ rps.  ceil(1000/1) = 1000ms between sends."""
     clock = FakeClock()
     _setup_registries(clock, rps=1.0, tpm=1_000_000)
+    await tmp_storage.ensure_dirs()
 
     batch = await _make_batch(session, status="validating", line_count=3)
 
@@ -530,7 +557,7 @@ async def test_us2_rps_pacing_holds_interval(session, engine) -> None:  # type: 
 
     respx.post(_UPSTREAM_URL).mock(side_effect=record_time)
 
-    worker = _make_worker(engine, clock)
+    worker = _make_worker(engine, clock, tmp_storage)
     await worker.process_batch(batch.id)
     await worker._client.aclose()
 
