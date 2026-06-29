@@ -1,0 +1,58 @@
+# Production-shaped compose for batch-llm-api (plan T17).
+#
+#   docker compose up
+#   curl -fsS http://localhost:8000/healthz   # -> {"status":"ok"}
+#
+# Postgres is brought up first; the app service waits for it to report healthy
+# before starting. The app's baked-in command then runs `alembic upgrade head`
+# (idempotent) and starts uvicorn, so a single `docker compose up` migrates the
+# schema and serves traffic with no manual init step.
+#
+# Secrets: upstream provider keys are required for the app to boot
+# (providers.yaml references MISTRAL_API_KEY / OPENAI_API_KEY). The defaults
+# below are non-empty placeholders so the service still boots for a /healthz
+# smoke; REPLACE them with real keys before sending real traffic. Set them in
+# the environment or in a git-ignored `.env` next to this file — compose reads
+# `.env` automatically for variable substitution.
+
+services:
+  postgres:
+    image: postgres:16
+    container_name: batch-llm-api-postgres
+    environment:
+      POSTGRES_USER: batch
+      POSTGRES_PASSWORD: batch
+      POSTGRES_DB: batch
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U batch -d batch"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  app:
+    build: .
+    image: batch-llm-api:latest
+    container_name: batch-llm-api
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg://batch:batch@postgres:5432/batch
+      AUTHORIZED_API_KEYS: ${AUTHORIZED_API_KEYS:-dev-key}
+      STORAGE_DIR: /data/storage
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-1}
+      # Required for startup (providers.yaml references these). Replace with real keys.
+      MISTRAL_API_KEY: ${MISTRAL_API_KEY:-replace-me}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-replace-me}
+    volumes:
+      - app-storage:/data
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  app-storage:

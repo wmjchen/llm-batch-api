@@ -1,0 +1,37 @@
+# Trim the build context sent to the daemon. The Dockerfile COPYs only what it
+# needs (pyproject.toml, uv.lock, alembic.ini, batch_llm_api/, migrations/,
+# providers.yaml); everything else here is excluded so it can't leak into the
+# image or slow the context upload.
+.git/
+.gitignore
+.venv/
+venv/
+env/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+
+# Secrets never enter the image (spec §7).
+.env
+.env.*
+!.env.example
+
+# Local runtime data + local-only artifacts.
+storage/
+plan.md
+*.sqlite
+*.sqlite3
+
+# Tests aren't shipped in the runtime image.
+tests/
+
+# Docker meta files (not needed inside the image).
+Dockerfile
+.dockerignore
+docker-compose*.yml
