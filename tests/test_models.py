@@ -1,8 +1,8 @@
 """Round-trip the ORM against the real Postgres test schema (spec §4 / plan T2).
 
 Covers each table's required columns, server defaults (object discriminator,
-created_at, status defaults), JSONB round-trip, and the idempotency_key unique
-constraint. Later slices depend on this exact layout.
+created_at, status defaults), and JSONB round-trip. Later slices depend on
+this exact layout.
 """
 
 from __future__ import annotations
@@ -11,7 +11,6 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
 
 from batch_llm_api.models import Batch, BatchLine, FileObject, Idempotency
 
@@ -112,19 +111,3 @@ async def test_idempotency_round_trip(session) -> None:  # type: ignore[no-untyp
     assert fetched is not None
     assert fetched.body_hash == "a" * 64
     assert fetched.batch_id == batch.id
-
-
-async def test_batch_idempotency_key_unique(session) -> None:  # type: ignore[no-untyped-def]
-    a = Batch(
-        endpoint="/v1/chat/completions",
-        input_file_id="file_a",
-        idempotency_key="dup-key",
-    )
-    b = Batch(
-        endpoint="/v1/chat/completions",
-        input_file_id="file_b",
-        idempotency_key="dup-key",
-    )
-    session.add_all([a, b])
-    with pytest.raises(IntegrityError):
-        await session.commit()

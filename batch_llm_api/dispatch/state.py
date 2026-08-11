@@ -35,7 +35,7 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 import structlog
-from sqlalchemy import func, select, update
+from sqlalchemy import select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -351,27 +351,6 @@ async def find_in_progress_line(
     return (await session.execute(stmt)).scalar_one_or_none()
 
 
-async def count_unresolved_lines(
-    session: AsyncSession,
-    batch_id: str,
-) -> int:
-    """Count ``pending`` + ``in_progress`` lines for a batch.
-
-    The worker calls this after a loop exit to decide whether to finalise
-    (zero unresolved → ``finalizing``) or simply return (still paused, lines
-    remain).
-    """
-    stmt = (
-        select(func.count())
-        .select_from(BatchLine)
-        .where(
-            BatchLine.batch_id == batch_id,
-            BatchLine.status.in_(["pending", "in_progress"]),
-        )
-    )
-    return (await session.execute(stmt)).scalar() or 0
-
-
 async def line_to_completed(
     session: AsyncSession,
     line_id: str,
@@ -461,7 +440,6 @@ __all__ = [
     "cancel_remaining_pending",
     "claim_pending_line",
     "clear_paused",
-    "count_unresolved_lines",
     "find_in_progress_line",
     "line_to_cancelled",
     "line_to_completed",

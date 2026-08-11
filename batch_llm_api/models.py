@@ -74,8 +74,6 @@ class Batch(Base):
 
     # Internal pause bookkeeping; not surfaced to callers (spec §3 pause/resume).
     paused_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    # Documented custom idempotency-key extension; NULL = none provided.
-    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True, unique=True)
 
     lines: Mapped[list[BatchLine]] = relationship(
         back_populates="batch", cascade="all, delete-orphan"

@@ -95,9 +95,8 @@ def test_batch_from_model_emits_documented_keys_only() -> None:
         "metadata",
     }
     assert set(dumped.keys()) == expected_keys
-    # Internal-only columns must never leak (spec §3 pause/idempotency are internal).
+    # Internal-only columns must never leak (spec §3 pause state is internal).
     assert "paused_until" not in dumped
-    assert "idempotency_key" not in dumped
 
 
 def test_batch_timestamps_are_unix_seconds() -> None:
