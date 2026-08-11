@@ -47,7 +47,7 @@ All runtime config is read from `.env` via `pydantic-settings`:
 | `MAX_FILE_SIZE_MB`      | `100`   | Max upload size (413 on exceed).             |
 | `BATCH_RETENTION_HOURS` | `168`   | Batch retention.                             |
 | `IDEMPOTENCY_TTL_HOURS` | `24`    | Idempotency-key TTL.                         |
-| `WORKER_CONCURRENCY`    | `1`     | Concurrent asyncio batch-tasks.              |
+| `WORKER_CONCURRENCY`    | `4`     | Concurrent asyncio batch-tasks; per-key RPS/TPM limiters still gate the upstream rate. |
 
 Provider upstream profiles (base URLs and keys) live in `providers.yaml`
 (not hot-reloaded; restart to apply).

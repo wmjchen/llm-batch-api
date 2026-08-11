@@ -43,7 +43,7 @@ services:
       DATABASE_URL: postgresql+psycopg://batch:batch@postgres:5432/batch
       AUTHORIZED_API_KEYS: ${AUTHORIZED_API_KEYS:-dev-key}
       STORAGE_DIR: /data/storage
-      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-1}
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-4}
       # Required for startup (providers.yaml references these). Replace with real keys.
       MISTRAL_API_KEY: ${MISTRAL_API_KEY:-replace-me}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-replace-me}
