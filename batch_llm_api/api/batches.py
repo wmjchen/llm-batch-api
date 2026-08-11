@@ -40,6 +40,7 @@ import structlog
 from fastapi import APIRouter, Depends, Header, Query
 from pydantic import ValidationError
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from batch_llm_api.auth import require_api_key
@@ -133,6 +134,73 @@ async def _lookup_idempotency(
         await db.flush()
         return None
     return row, batch
+
+
+async def _commit_with_idempotency_claim(
+    db: AsyncSession,
+    *,
+    batch_row: Batch,
+    idempotency_key: str | None,
+    body_hash: str,
+    now: datetime,
+) -> Batch:
+    """Commit the pending batch while claiming the key first-writer-wins.
+
+    The initial ``_lookup_idempotency`` short-circuit misses a truly
+    concurrent create: two requests can both pass the lookup and both build a
+    batch. The ``INSERT … ON CONFLICT DO NOTHING`` is the arbiter — the
+    loser's INSERT blocks on the winner's uncommitted unique-index entry and
+    then returns no rows, instead of dying on the constraint at commit time.
+    The loser rolls back its half-built batch and re-resolves the committed
+    winner (now visible to this session) under the usual same-key semantics.
+    """
+    if idempotency_key is None:
+        await db.commit()
+        await db.refresh(batch_row)
+        return batch_row
+
+    claim = (
+        pg_insert(Idempotency)
+        .values(
+            key=idempotency_key,
+            batch_id=batch_row.id,
+            body_hash=body_hash,
+            created_at=now,
+            expires_at=now + timedelta(hours=settings.idempotency_ttl_hours),
+        )
+        .on_conflict_do_nothing(index_elements=["key"])
+        .returning(Idempotency.key)
+    )
+    claimed = (await db.execute(claim)).scalar_one_or_none()
+    if claimed is not None:
+        await db.commit()
+        await db.refresh(batch_row)
+        return batch_row
+
+    # Lost the race — ON CONFLICT blocks until the competing transaction ends,
+    # so the winner's row is committed and visible to the re-read below. The
+    # winner cannot be its post-commit-delete self: idempotency rows are
+    # TTL-cleaned, and the claim only collides with a fresh winner.
+    await db.rollback()
+    winner = await db.get(Idempotency, idempotency_key)
+    if winner is None:
+        # The competing transaction rolled back; nothing claimed the key and
+        # our batch went with it. Surface as a conflict rather than retrying
+        # silently — the caller's retry wins cleanly.
+        raise ConflictError(
+            "Concurrent idempotent create aborted; retry the request.",
+            code="idempotency_key_conflict",
+            param="idempotency_key",
+        )
+    if winner.body_hash != body_hash:
+        raise ConflictError(
+            "Idempotency key already in use with a different request body.",
+            code="idempotency_key_conflict",
+            param="idempotency_key",
+        )
+    winner_batch = await db.get(Batch, winner.batch_id)
+    assert winner_batch is not None  # FK target; batches are never deleted in v1
+    return winner_batch
 
 
 # --------------------------------------------------------------------------- #
@@ -342,18 +410,13 @@ async def create_batch(
         )
         db.add(batch_row)
         await db.flush()  # populate batch_row.id from the client-side default
-        if idempotency_key is not None:
-            db.add(
-                Idempotency(
-                    key=idempotency_key,
-                    batch_id=batch_row.id,
-                    body_hash=body_hash,
-                    created_at=now,
-                    expires_at=now + timedelta(hours=settings.idempotency_ttl_hours),
-                )
-            )
-        await db.commit()
-        await db.refresh(batch_row)
+        batch_row = await _commit_with_idempotency_claim(
+            db,
+            batch_row=batch_row,
+            idempotency_key=idempotency_key,
+            body_hash=body_hash,
+            now=now,
+        )
         log.info(
             "batches.create.failed_validation",
             batch_id=batch_row.id,
@@ -399,18 +462,13 @@ async def create_batch(
             )
         )
 
-    if idempotency_key is not None:
-        db.add(
-            Idempotency(
-                key=idempotency_key,
-                batch_id=batch_row.id,
-                body_hash=body_hash,
-                created_at=now,
-                expires_at=now + timedelta(hours=settings.idempotency_ttl_hours),
-            )
-        )
-    await db.commit()
-    await db.refresh(batch_row)
+    batch_row = await _commit_with_idempotency_claim(
+        db,
+        batch_row=batch_row,
+        idempotency_key=idempotency_key,
+        body_hash=body_hash,
+        now=now,
+    )
     log.info(
         "batches.create.validating",
         batch_id=batch_row.id,

@@ -27,6 +27,7 @@ Coverage per the plan AC:
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
@@ -581,6 +582,179 @@ async def test_idempotency_no_key_creates_independent_batches(
 
     # No idempotency rows at all.
     assert (await db_session.execute(select(Idempotency))).scalars().all() == []
+
+
+# --- idempotency: concurrent same-key creates (first-writer-wins) ------------
+
+
+@pytest.mark.asyncio
+async def test_idempotency_concurrent_same_key_same_body_one_batch(
+    client: httpx.AsyncClient, maker: async_sessionmaker[AsyncSession]
+) -> None:
+    """Two truly concurrent creates with the same key + body: one batch, no 500.
+
+    Without the ON CONFLICT claim, both requests pass the initial lookup, both
+    insert the idempotency row, and one dies on the unique constraint at commit
+    time (spec US-3: same key + same body → same batch, never an error).
+    """
+    file_id = await _upload_file(client, _lines(("req-0", "openai/gpt-4o-mini")))
+
+    r1, r2 = await asyncio.gather(
+        _create_batch(client, file_id, idempotency_key="race"),
+        _create_batch(client, file_id, idempotency_key="race"),
+    )
+
+    assert r1.status_code == 200 and r2.status_code == 200
+    assert r1.json()["id"] == r2.json()["id"]
+
+    async with maker() as s:
+        batches = list(
+            (await s.execute(select(Batch).execution_options(populate_existing=True)))
+            .scalars()
+            .all()
+        )
+        assert len(batches) == 1
+        idems = list(
+            (await s.execute(select(Idempotency).execution_options(populate_existing=True)))
+            .scalars()
+            .all()
+        )
+        assert len(idems) == 1
+        # The loser's half-built batch_lines were rolled back, not duplicated.
+        lines = list(
+            (await s.execute(select(BatchLine).execution_options(populate_existing=True)))
+            .scalars()
+            .all()
+        )
+        assert len(lines) == 1
+
+
+@pytest.mark.asyncio
+async def test_idempotency_concurrent_same_key_different_body_one_409(
+    client: httpx.AsyncClient,
+) -> None:
+    """A same-key race with different bodies: exactly one 200 and one 409."""
+    file_id = await _upload_file(client, _lines(("req-0", "openai/gpt-4o-mini")))
+
+    r1, r2 = await asyncio.gather(
+        _create_batch(client, file_id, idempotency_key="race"),
+        _create_batch(client, file_id, endpoint="/v1/embeddings", idempotency_key="race"),
+    )
+
+    assert sorted(r.status_code for r in (r1, r2)) == [200, 409]
+
+
+@pytest.mark.asyncio
+async def test_idempotency_claim_loser_blocks_and_resolves_winner(
+    maker: async_sessionmaker[AsyncSession],
+    _truncate: None,
+) -> None:
+    """First-writer-wins under a genuinely overlapping unique-index conflict.
+
+    The losing claim INSERT waits on the winner's uncommitted index entry and
+    reports no inserted row once the winner commits; the loser then rolls back
+    its own batch and resolves the winner's batch — never a 500.
+    """
+    from batch_llm_api.api.batches import _commit_with_idempotency_claim
+
+    now = datetime.now(tz=UTC)
+
+    async def winner() -> Batch:
+        async with maker() as s:
+            batch = Batch(
+                endpoint="/v1/chat/completions",
+                input_file_id="file_x",
+                status="validating",
+            )
+            s.add(batch)
+            await s.flush()
+            await asyncio.sleep(0.3)  # hold the uncommitted unique entry
+            return await _commit_with_idempotency_claim(
+                s,
+                batch_row=batch,
+                idempotency_key="race",
+                body_hash="h" * 64,
+                now=now,
+            )
+
+    async def loser() -> Batch:
+        await asyncio.sleep(0.05)  # start after the winner holds the entry
+        async with maker() as s:
+            batch = Batch(
+                endpoint="/v1/chat/completions",
+                input_file_id="file_x",
+                status="validating",
+            )
+            s.add(batch)
+            await s.flush()
+            return await _commit_with_idempotency_claim(
+                s,
+                batch_row=batch,
+                idempotency_key="race",
+                body_hash="h" * 64,
+                now=now,
+            )
+
+    won, lost = await asyncio.gather(winner(), loser())
+    assert lost.id == won.id
+
+    async with maker() as s:
+        assert len(list((await s.execute(select(Batch))).scalars().all())) == 1
+        assert len(list((await s.execute(select(Idempotency))).scalars().all())) == 1
+
+
+@pytest.mark.asyncio
+async def test_idempotency_claim_hash_mismatch_loser_gets_409(
+    maker: async_sessionmaker[AsyncSession],
+    _truncate: None,
+) -> None:
+    """The ON CONFLICT fallback enforces the body-hash rule.
+
+    Sequential here (no clock games): the loser skips the initial lookup
+    short-circuit and exercises the claim path directly — differing bodies
+    still surface the 409 envelope, and the loser's batch is rolled back.
+    """
+    from batch_llm_api.api.batches import _commit_with_idempotency_claim
+    from batch_llm_api.errors import ConflictError
+
+    now = datetime.now(tz=UTC)
+
+    async with maker() as s:
+        batch = Batch(
+            endpoint="/v1/chat/completions",
+            input_file_id="file_x",
+            status="validating",
+        )
+        s.add(batch)
+        await s.flush()
+        await _commit_with_idempotency_claim(
+            s,
+            batch_row=batch,
+            idempotency_key="race",
+            body_hash="h" * 64,
+            now=now,
+        )
+
+    async with maker() as s:
+        batch = Batch(
+            endpoint="/v1/chat/completions",
+            input_file_id="file_x",
+            status="validating",
+        )
+        s.add(batch)
+        await s.flush()
+        with pytest.raises(ConflictError, match="different request body"):
+            await _commit_with_idempotency_claim(
+                s,
+                batch_row=batch,
+                idempotency_key="race",
+                body_hash="g" * 64,
+                now=now,
+            )
+
+    # The loser's batch rolled back with the conflict.
+    async with maker() as s:
+        assert len(list((await s.execute(select(Batch))).scalars().all())) == 1
 
 
 # --- file lookup / boundary validation --------------------------------------
