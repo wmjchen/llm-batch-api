@@ -233,6 +233,10 @@ class Worker:
             if outcome is LineOutcome.PAUSED:
                 # Slot released; scheduler resumes when paused_until passes.
                 return
+            if outcome is LineOutcome.CANCELLED:
+                # The batch left in_progress mid-backoff; the claimed line
+                # was already flipped to cancelled by dispatch_line.
+                return
             # COMPLETED or FAILED → loop continues to the next line.
 
 

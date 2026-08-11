@@ -29,11 +29,12 @@ from typing import Any
 
 import httpx
 import structlog
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from batch_llm_api.dispatch import state
 from batch_llm_api.limiters import Clock, get_limiters
-from batch_llm_api.models import BatchLine
+from batch_llm_api.models import Batch, BatchLine
 from batch_llm_api.providers import get_registry
 from batch_llm_api.tokencount import estimate_prompt_tokens
 
@@ -55,6 +56,7 @@ class LineOutcome(enum.Enum):
     COMPLETED = "completed"
     FAILED = "failed"
     PAUSED = "paused"
+    CANCELLED = "cancelled"
 
 
 async def dispatch_line(
@@ -75,7 +77,10 @@ async def dispatch_line(
 
     Returns ``PAUSED`` when the batch should release its worker slot
     (TPM exhaustion or retry-cap).  The line stays ``in_progress`` and the
-    scheduler resumes it once ``paused_until`` has passed.
+    scheduler resumes it once ``paused_until`` has passed.  Returns
+    ``CANCELLED`` when the batch left ``in_progress`` while a retry was
+    backing off — the claimed line is flipped to ``cancelled`` and no
+    further upstream request is sent for it.
     """
     # --- resolve provider/key (spec §3 step 2-3) ---
     resolved = get_registry().resolve(f"{line.provider}/{line.upstream_model}")
@@ -131,6 +136,9 @@ async def dispatch_line(
             # exception here kills the worker task and the scanner would
             # re-pick the batch in a hot 0.5s loop until the upstream recovers.
             if attempt < len(_RETRY_DELAYS):
+                if await _batch_left_in_progress(session, line.batch_id):
+                    await state.line_to_cancelled(session, line.id)
+                    return LineOutcome.CANCELLED
                 delay = float(_RETRY_DELAYS[attempt])
                 log.info(
                     "dispatch.retry_transport",
@@ -182,6 +190,9 @@ async def dispatch_line(
 
         # --- 429 / 5xx: retryable (spec §3 step 8) ---
         if attempt < len(_RETRY_DELAYS):
+            if await _batch_left_in_progress(session, line.batch_id):
+                await state.line_to_cancelled(session, line.id)
+                return LineOutcome.CANCELLED
             delay = _compute_delay(attempt, response.headers, clock)
             log.info(
                 "dispatch.retry",
@@ -209,6 +220,23 @@ async def dispatch_line(
 
 
 # --- helpers -----------------------------------------------------------------
+
+
+async def _batch_left_in_progress(session: AsyncSession, batch_id: str) -> bool:
+    """True when the batch was cancelled/expired/failed while a line backed off.
+
+    Spec §3's "in-flight lines finish on their own" covers the request already
+    in flight; it does not license up to ~13 minutes of retries against a
+    cancelled batch.  Re-read with ``populate_existing`` so a cancel committed
+    by the API route isn't masked by this session's identity map (mirrors the
+    worker's between-lines check in ``worker._dispatch_loop``).
+    """
+    status = await session.scalar(
+        select(Batch.status)
+        .where(Batch.id == batch_id)
+        .execution_options(populate_existing=True)
+    )
+    return status != "in_progress"
 
 
 def _compute_delay(
