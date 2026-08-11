@@ -462,6 +462,118 @@ async def test_worker_resumes_after_transport_pause(session, engine, tmp_storage
     await worker._client.aclose()
 
 
+async def _cancel_batch(session, batch_id: str, now: datetime) -> None:  # type: ignore[no-untyped-def]
+    """Mirror the T11 cancel endpoint's state (spec §3 cancel flow)."""
+    await state.batch_to_cancelling(session, batch_id, now=now)
+    await state.clear_paused(session, batch_id)
+    await state.cancel_remaining_pending(session, batch_id)
+    await state.batch_to_cancelled(session, batch_id, now=now)
+
+
+@respx.mock
+async def test_dispatch_line_cancel_during_http_backoff(session) -> None:  # type: ignore[no-untyped-def]
+    """Cancel landing mid-backoff stops the retry chain; no further send."""
+    clock = FakeClock()
+    _setup_registries(clock)
+
+    batch = await _make_batch(session, status="in_progress", line_count=1)
+    line = await state.claim_pending_line(session, batch.id)
+    assert line is not None
+
+    async def side_effect(request):  # type: ignore[no-untyped-def]
+        await _cancel_batch(session, batch.id, clock.now())
+        return httpx.Response(500, json={"error": "srv"})
+
+    route = respx.post(_UPSTREAM_URL).mock(side_effect=side_effect)
+
+    client = httpx.AsyncClient()
+    outcome = await dispatch_line(line, session=session, client=client, clock=clock)
+    await client.aclose()
+
+    assert outcome is LineOutcome.CANCELLED
+    assert route.call_count == 1  # the retry never went out
+    assert clock.slept == []  # never even entered the sleep
+    fetched = await _refetch(session, BatchLine, line.id)
+    assert fetched.status == "cancelled"
+
+
+@respx.mock
+async def test_dispatch_line_cancel_during_transport_backoff(session) -> None:  # type: ignore[no-untyped-def]
+    """Same cancel interrupt applies to the transport-error retry branch."""
+    clock = FakeClock()
+    _setup_registries(clock)
+
+    batch = await _make_batch(session, status="in_progress", line_count=1)
+    line = await state.claim_pending_line(session, batch.id)
+    assert line is not None
+
+    route = respx.post(_UPSTREAM_URL).mock(
+        side_effect=httpx.ConnectError("connection refused")
+    )
+
+    client = httpx.AsyncClient()
+
+    # The cancel lands before the first attempt (the claimed line still
+    # fires that one in-flight send); the retry branch then sees the batch
+    # left in_progress and stops the chain before scheduling any delay.
+    await _cancel_batch(session, batch.id, clock.now())
+    outcome = await dispatch_line(line, session=session, client=client, clock=clock)
+    await client.aclose()
+
+    assert outcome is LineOutcome.CANCELLED
+    assert route.call_count == 1
+    assert clock.slept == []
+    fetched = await _refetch(session, BatchLine, line.id)
+    assert fetched.status == "cancelled"
+
+
+@respx.mock
+async def test_worker_cancel_during_backoff_stops_upstream_calls(
+    session, engine, tmp_storage
+) -> None:  # type: ignore[no-untyped-def]
+    """Worker-level: a cancelled batch stops hitting the upstream immediately.
+
+    Before this fix the retry chain ran to completion in the background —
+    up to ~13 minutes of extra requests after the caller cancelled.
+    """
+    clock = FakeClock()
+    _setup_registries(clock)
+    await tmp_storage.ensure_dirs()
+
+    batch = await _make_batch(session, status="validating", line_count=2)
+
+    call_count = 0
+
+    async def side_effect(request):  # type: ignore[no-untyped-def]
+        nonlocal call_count
+        call_count += 1
+        await _cancel_batch(session, batch.id, clock.now())
+        return httpx.Response(500, json={"error": "srv"})
+
+    respx.post(_UPSTREAM_URL).mock(side_effect=side_effect)
+
+    worker = _make_worker(engine, clock, tmp_storage)
+    await worker.process_batch(batch.id)
+    await worker._client.aclose()
+
+    assert call_count == 1  # the 500's retry was cancelled, never sent
+    lines = (
+        (
+            await session.execute(
+                select(BatchLine)
+                .where(BatchLine.batch_id == batch.id)
+                .order_by(BatchLine.line_no)
+                .execution_options(populate_existing=True)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    # in-flight line cancelled by dispatch_line; remaining pending by the
+    # cancel flow's cancel_remaining_pending.
+    assert [ln.status for ln in lines] == ["cancelled", "cancelled"]
+
+
 # ---------------------------------------------------------------------------
 # Worker.process_batch: integration tests
 # ---------------------------------------------------------------------------
