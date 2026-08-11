@@ -293,11 +293,10 @@ async def test_create_returns_validating_batch_with_persisted_lines(
     assert lines[1].provider == "mistral"
     assert lines[1].upstream_model == "mistral-medium"
 
-    # Batch row persisted; no idempotency key on this batch.
+    # Batch row persisted.
     batch = await db_session.get(Batch, obj["id"])
     assert batch is not None
     assert batch.status == "validating"
-    assert batch.idempotency_key is None
 
 
 @pytest.mark.asyncio

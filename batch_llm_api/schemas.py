@@ -4,7 +4,7 @@ These models are the **wire shape** server code emits; they are byte-compatible
 with the official ``openai`` SDK so a drop-in client (US-1) round-trips them
 without coercion. They are deliberately separate from ``models.py`` (the ORM):
 the ORM mirrors spec §4 exactly including internal-only columns
-(``paused_until``, ``idempotency_key``, ``content_path``) that must never reach
+(``paused_until``, ``content_path``) that must never reach
 the wire, and one internal-only file purpose (``batch_error``) that the SDK's
 ``FileObject.purpose`` literal rejects — so ``FileObject.from_model`` folds it
 onto the SDK-valid ``batch_output`` value before serialization.
@@ -58,8 +58,8 @@ class BatchRequestCounts(BaseModel):
 class Batch(BaseModel):
     """OpenAI ``Batch`` object — field-for-field with ``openai.types.batch.Batch``.
 
-    Internal-only columns (``paused_until``, ``idempotency_key``) are NOT surfaced
-    here; spec §3 calls the pause state "internal" / "caller-visible status stays
+    The internal-only ``paused_until`` column is NOT surfaced here; spec §3
+    calls the pause state "internal" / "caller-visible status stays
     in_progress". SDK-only optional fields ``model`` and ``usage`` are omitted
     (the SDK accepts absent optionals) since the data model does not track them.
     """
@@ -102,7 +102,7 @@ class Batch(BaseModel):
 
         ``object`` is hard-coded: the column default is ``"batch"`` and ``b.object``
         is the storage-time discriminator, never caller-controlled. Internal-only
-        paused/idempotency bookkeeping is dropped here (spec §3).
+        pause bookkeeping is dropped here (spec §3).
         """
         return cls(
             id=b.id,

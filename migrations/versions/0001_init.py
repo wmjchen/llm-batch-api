@@ -55,8 +55,6 @@ def upgrade() -> None:
         sa.Column("errors", postgresql.JSONB, nullable=True),
         sa.Column("metadata", postgresql.JSONB, nullable=True),
         sa.Column("paused_until", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("idempotency_key", sa.String(128), nullable=True),
-        sa.UniqueConstraint("idempotency_key", name="uq_batches_idempotency_key"),
     )
     op.create_index("ix_batches_status_paused_until", "batches", ["status", "paused_until"])
 
