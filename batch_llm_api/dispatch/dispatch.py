@@ -122,7 +122,36 @@ async def dispatch_line(
     upstream_body = {**line.body, "model": resolved.upstream_model}
 
     for attempt in range(len(_RETRY_DELAYS) + 1):  # initial send + retries
-        response = await client.post(url, json=upstream_body, headers=headers)
+        try:
+            response = await client.post(url, json=upstream_body, headers=headers)
+        except httpx.TransportError as exc:
+            # Network-layer failure (connect/DNS/timeout): no HTTP signal, but
+            # just as transient as 429/5xx, so it shares that escalation path
+            # (minus Retry-After, which needs a response).  An unhandled
+            # exception here kills the worker task and the scanner would
+            # re-pick the batch in a hot 0.5s loop until the upstream recovers.
+            if attempt < len(_RETRY_DELAYS):
+                delay = float(_RETRY_DELAYS[attempt])
+                log.info(
+                    "dispatch.retry_transport",
+                    batch_id=line.batch_id,
+                    line_id=line.id,
+                    attempt=attempt + 1,
+                    delay=delay,
+                    error=str(exc),
+                )
+                await clock.sleep(delay)
+                continue
+            until = clock.now() + timedelta(seconds=_PAUSE_SECONDS)
+            await state.mark_paused(session, line.batch_id, until=until)
+            log.info(
+                "dispatch.transport_exhausted",
+                batch_id=line.batch_id,
+                line_id=line.id,
+                attempts=attempt + 1,
+                error=str(exc),
+            )
+            return LineOutcome.PAUSED
 
         # --- 2xx: reconcile + complete (spec §3 step 7) ---
         if 200 <= response.status_code < 300:

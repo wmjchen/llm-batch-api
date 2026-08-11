@@ -372,6 +372,96 @@ async def test_dispatch_line_tpm_pause(session) -> None:  # type: ignore[no-unty
     assert fetched_batch.status == "in_progress"  # caller-visible
 
 
+@respx.mock
+async def test_dispatch_line_connect_error_retries_then_success(session) -> None:  # type: ignore[no-untyped-def]
+    """Transport failure → same backoff chain as 429/5xx, then 2xx succeeds."""
+    clock = FakeClock()
+    _setup_registries(clock)
+
+    batch = await _make_batch(session, status="in_progress", line_count=1)
+    line = await state.claim_pending_line(session, batch.id)
+    assert line is not None
+
+    route = respx.post(_UPSTREAM_URL).mock(
+        side_effect=[
+            httpx.ConnectError("connection refused"),
+            _upstream_response(200),
+        ]
+    )
+
+    client = httpx.AsyncClient()
+    outcome = await dispatch_line(line, session=session, client=client, clock=clock)
+    await client.aclose()
+
+    assert outcome is LineOutcome.COMPLETED
+    assert route.call_count == 2
+    # Transport failures share the HTTP retry chain (no Retry-After to honour).
+    assert clock.slept == [1.0]
+    fetched = await _refetch(session, BatchLine, line.id)
+    assert fetched.status == "completed"
+
+
+@respx.mock
+async def test_dispatch_line_transport_error_exhausted_pauses(session) -> None:  # type: ignore[no-untyped-def]
+    """Persistent transport failure → backoff exhausts → pause + release slot.
+
+    Before this fix, the exception escaped ``dispatch_line`` and killed the
+    worker task: the batch was re-picked by the scanner every 0.5s with no
+    backoff for as long as the upstream was down.
+    """
+    clock = FakeClock()
+    _setup_registries(clock)
+
+    batch = await _make_batch(session, status="in_progress", line_count=1)
+    line = await state.claim_pending_line(session, batch.id)
+    assert line is not None
+
+    respx.post(_UPSTREAM_URL).mock(side_effect=httpx.ConnectError("connection refused"))
+
+    client = httpx.AsyncClient()
+    outcome = await dispatch_line(line, session=session, client=client, clock=clock)
+    await client.aclose()
+
+    assert outcome is LineOutcome.PAUSED
+    assert clock.slept == [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 300.0]
+
+    fetched_line = await _refetch(session, BatchLine, line.id)
+    assert fetched_line.status == "in_progress"
+    fetched_batch = await _refetch(session, Batch, batch.id)
+    assert fetched_batch.status == "in_progress"
+    assert fetched_batch.paused_until is not None
+
+
+@respx.mock
+async def test_worker_resumes_after_transport_pause(session, engine, tmp_storage) -> None:  # type: ignore[no-untyped-def]
+    """Upstream flappy, then healthy: pause → clock advance → resume completes."""
+    clock = FakeClock()
+    _setup_registries(clock)
+    await tmp_storage.ensure_dirs()
+
+    batch = await _make_batch(session, status="validating", line_count=1)
+    respx.post(_UPSTREAM_URL).mock(side_effect=httpx.ConnectError("connection refused"))
+
+    worker = _make_worker(engine, clock, tmp_storage)
+
+    # First run: the whole backoff chain burns, then the batch pauses.
+    await worker.process_batch(batch.id)
+    fetched = await _refetch(session, Batch, batch.id)
+    assert fetched.paused_until is not None
+    assert fetched.status == "in_progress"
+
+    clock.advance(61)
+    respx.clear()
+    respx.post(_UPSTREAM_URL).mock(return_value=_upstream_response(200))
+
+    await worker.process_batch(batch.id)
+    fetched = await _refetch(session, Batch, batch.id)
+    assert fetched.status == "completed"
+    assert fetched.paused_until is None
+
+    await worker._client.aclose()
+
+
 # ---------------------------------------------------------------------------
 # Worker.process_batch: integration tests
 # ---------------------------------------------------------------------------
